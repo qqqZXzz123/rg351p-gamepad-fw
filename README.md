@@ -103,12 +103,36 @@ USB HID-геймпадом. Никаких эмуляторов, оболоче�
 ```bash
 sudo apt-get install -y build-essential git wget cpio unzip rsync bc file \
     patch perl tar libncurses-dev python3 python3-setuptools libssl-dev swig
-./build.sh                 # скачает Buildroot и соберёт образ
-./build.sh menuconfig      # настройки Buildroot
-./build.sh linux-menuconfig
+bash build.sh                 # скачает Buildroot и соберёт образ
+bash build.sh menuconfig      # настройки Buildroot
+bash build.sh linux-menuconfig
 ```
 
 Клон Buildroot кладётся в `./work/`, загрузки — в `./dl/`, результат — в `./output/images/`.
+
+### 3.3 Бит исполняемости (важно, если файлы копировали, а не клонировали)
+
+Скрипты должны быть исполняемыми. **Buildroot запускает `post-build.sh` и
+`post-image.sh` напрямую** (`Makefile`, цель `target-finalize`:
+`$(EXTRA_ENV) $(BR2_ROOTFS_POST_BUILD_SCRIPT) $(TARGET_DIR)`), поэтому без `+x`
+сборка падает на самом конце — уже после часа компиляции. Симптом в CI:
+`Process completed with exit code 126`.
+
+Проверить и починить в git (режимы хранятся в индексе, `100755` = исполняемый):
+
+```bash
+git ls-files -s build.sh tools/*.sh board/anbernic/rg351p/post-*.sh \
+                package/rg351p-gamepad/S90rg351p-gamepad
+git update-index --chmod=+x build.sh tools/gen-gamepad-desc.sh \
+                board/anbernic/rg351p/post-build.sh \
+                board/anbernic/rg351p/post-image.sh \
+                package/rg351p-gamepad/S90rg351p-gamepad
+git commit -m "chmod +x: скрипты должны быть исполняемыми"
+```
+
+Workflow на всякий случай делает `chmod +x` сам в обоих заданиях, так что в CI
+это больше не воспроизведётся. `S90rg351p-gamepad` и бинарник демона ставятся
+через `$(INSTALL) -m 0755`, их режим в git не важен.
 
 ---
 

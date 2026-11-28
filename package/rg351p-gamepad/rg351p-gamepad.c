@@ -77,6 +77,7 @@
 #define MAX_DEVICES      8
 #define MAX_BUTTONS      64
 #define KEEPALIVE_DEF_MS 8
+#define WAIT_DEF_SEC     20
 #define POLL_HZ          250
 
 /* Кнопка 1..16 -> бит в отчёте */
@@ -94,7 +95,7 @@ static int opt_dry_run;
 static int opt_no_grab;
 static int opt_setup_only;
 static int keepalive_ms = KEEPALIVE_DEF_MS;
-static int wait_seconds = 20;
+static int wait_seconds = WAIT_DEF_SEC;
 static const char *opt_device;
 static const char *opt_hidg = DEFAULT_HIDG;
 static const char *opt_conf = DEFAULT_CONF;
@@ -997,9 +998,9 @@ static void on_signal(int sig)
 	want_stop = 1;
 }
 
-static void usage(const char *argv0)
+static void usage(FILE *out, const char *argv0)
 {
-	fprintf(stderr,
+	fprintf(out,
 		"Использование: %s [опции]\n"
 		"  -d            dry-run: не создавать гаджет, не писать в hidg\n"
 		"  -s            только создать гаджет и выйти (проверка)\n"
@@ -1010,7 +1011,7 @@ static void usage(const char *argv0)
 		"  -D PATH       устройство ввода (иначе автопоиск)\n"
 		"  -H PATH       hidg (по умолчанию %s)\n"
 		"  -M PATH       конфиг (по умолчанию %s)\n",
-		argv0, KEEPALIVE_DEF_MS, 20, DEFAULT_HIDG, DEFAULT_CONF);
+		argv0, KEEPALIVE_DEF_MS, WAIT_DEF_SEC, DEFAULT_HIDG, DEFAULT_CONF);
 }
 
 int main(int argc, char **argv)
@@ -1035,7 +1036,8 @@ int main(int argc, char **argv)
 		case 'D': opt_device = optarg; break;
 		case 'H': opt_hidg = optarg; break;
 		case 'M': opt_conf = optarg; break;
-		default:  usage(argv[0]); return 2;
+		case 'h': usage(stdout, argv[0]); return 0;
+		default:  usage(stderr, argv[0]); return 2;
 		}
 	}
 	if (keepalive_ms < 1)

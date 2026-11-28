@@ -68,6 +68,13 @@ CONFIG_LEDS_TRIGGER_HEARTBEAT=y
 # --- USB: только режим устройства (гаджет) ----------------------------------
 CONFIG_USB=y
 CONFIG_USB_ANNOUNCE_NEW_DEVICES=y
+# ВАЖНО: PHY_ROCKCHIP_INNO_USB2 имеет "depends on EXTCON", а EXTCON — скрытый
+# символ, который никто на этой платформе не выбирает, кроме EXTCON_USB_GPIO
+# (select EXTCON). В arm64 defconfig он и так включён, но закрепляем явно:
+# если EXTCON пропадёт, PHY_ROCKCHIP_INNO_USB2 молча выпадет из конфига и USB
+# не заработает вообще. Самого узла usb-extcon в нашем DTS нет — драйвер просто
+# не найдёт устройство, это безопасно.
+CONFIG_EXTCON_USB_GPIO=y
 CONFIG_USB_DWC2=y
 # dual-role, а не peripheral: ядро сможет и переключать роль через
 # /sys/class/udc/*/device/usb_role/*/role, если это понадобится.

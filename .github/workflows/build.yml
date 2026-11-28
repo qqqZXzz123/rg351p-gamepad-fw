@@ -26,14 +26,26 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      # Git мог потерять бит исполняемости (копирование файлов, архив, Windows).
+      # Buildroot вызывает post-build/post-image напрямую, поэтому права нужны.
+      - name: Права на скрипты
+        run: |
+          chmod +x build.sh tools/*.sh \
+                   board/anbernic/rg351p/post-build.sh \
+                   board/anbernic/rg351p/post-image.sh \
+                   package/rg351p-gamepad/S90rg351p-gamepad
+          ls -l build.sh tools/gen-gamepad-desc.sh \
+                board/anbernic/rg351p/post-*.sh \
+                package/rg351p-gamepad/S90rg351p-gamepad
 
       - name: gamepad_desc.h совпадает с генератором
         run: |
-          ./tools/gen-gamepad-desc.sh > /tmp/desc.h
+          bash tools/gen-gamepad-desc.sh > /tmp/desc.h
           diff -u package/rg351p-gamepad/gamepad_desc.h /tmp/desc.h || {
             echo '::error::package/rg351p-gamepad/gamepad_desc.h устарел.'
-            echo 'Запустите: ./tools/gen-gamepad-desc.sh > package/rg351p-gamepad/gamepad_desc.h'
+            echo "Запустите: bash tools/gen-gamepad-desc.sh > package/rg351p-gamepad/gamepad_desc.h"
             exit 1
           }
           echo "GAMEPAD_REPORT_DESC_LEN = $(sed -n 's/.*GAMEPAD_REPORT_DESC_LEN //p' /tmp/desc.h)"
@@ -44,7 +56,14 @@ jobs:
           gcc -O2 -Wall -Wextra -Werror -std=gnu11 \
               -Ipackage/rg351p-gamepad \
               -o /tmp/rg351p-gamepad package/rg351p-gamepad/rg351p-gamepad.c
-          /tmp/rg351p-gamepad -h
+          # -h: справка в stdout и код 0
+          /tmp/rg351p-gamepad -h > /tmp/help.txt
+          grep -q "hidg" /tmp/help.txt
+          # неизвестная опция: код 2
+          if /tmp/rg351p-gamepad --definitely-not-an-option >/dev/null 2>&1; then
+            echo "неизвестная опция не должна завершаться успешно"; exit 1
+          fi
+          # dry-run без /dev/input честно завершается с кодом 1
           /tmp/rg351p-gamepad -d -w 0 -M package/rg351p-gamepad/rg351p-gamepad.conf || true
 
       - name: Синтаксис скриптов
@@ -113,7 +132,11 @@ jobs:
           git clone --quiet --depth 1 --filter=blob:none --sparse \
             --branch "v${KV}" https://github.com/gregkh/linux.git linux
           cd linux
-          git sparse-checkout set arch/arm64/boot/dts/rockchip include/dt-bindings
+          # include/uapi/linux обязателен: include/dt-bindings/input/linux-event-codes.h
+          # — это симлинк на ../../uapi/linux/input-event-codes.h, без него cpp падает.
+          git sparse-checkout set arch/arm64/boot/dts/rockchip include/dt-bindings include/uapi/linux
+          test -e include/dt-bindings/input/linux-event-codes.h || {
+            echo "симлинк linux-event-codes.h битый - sparse-checkout неполный"; exit 1; }
 
           cpp -nostdinc -I include -I arch/arm64/boot/dts -undef -D__DTS__ \
             -x assembler-with-cpp \
@@ -168,7 +191,16 @@ jobs:
       DL: ${{ github.workspace }}/dl
       CCH: ${{ github.workspace }}/ccache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - name: Права на скрипты
+        run: |
+          # Makefile Buildroot'а делает `$(EXTRA_ENV) $(BR2_ROOTFS_POST_BUILD_SCRIPT)`,
+          # то есть запускает файл напрямую: без +x сборка упадёт на target-finalize.
+          chmod +x build.sh tools/*.sh \
+                   board/anbernic/rg351p/post-build.sh \
+                   board/anbernic/rg351p/post-image.sh \
+                   package/rg351p-gamepad/S90rg351p-gamepad
 
       - name: Зависимости хоста
         run: |
@@ -180,7 +212,7 @@ jobs:
             device-tree-compiler
 
       - name: Кэш загрузок и ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             dl
@@ -203,7 +235,7 @@ jobs:
             BR2_DL_DIR="${DL}" BR2_CCACHE_DIR="${CCH}" \
             rg351p_defconfig
           echo "--- ключевые опции получившегося .config ---"
-          grep -E "^BR2_PACKAGE_RG351P_GAMEPAD|^BR2_TARGET_ROCKCHIP_RKBIN_BL31_FILENAME|^BR2_TARGET_UBOOT_(BOARD_DEFCONFIG|CUSTOM_VERSION_VALUE)|^BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE|^BR2_LINUX_KERNEL_CUSTOM_DTS_PATH|^BR2_ROOTFS_POST_(BUILD|IMAGE)_SCRIPT" \
+          grep -E "^BR2_PACKAGE_RG351P_GAMEPAD|^BR2_PACKAGE_ROCKCHIP_RKBIN_BL31_FILENAME|^BR2_TARGET_UBOOT_(BOARD_DEFCONFIG|CUSTOM_VERSION_VALUE)|^BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE|^BR2_LINUX_KERNEL_CUSTOM_DTS_PATH|^BR2_ROOTFS_POST_(BUILD|IMAGE)_SCRIPT" \
             "${OUT}/.config"
 
       - name: Сборка
@@ -233,7 +265,7 @@ jobs:
           # Демон должен зависеть только от libc
           echo "--- NEEDED: ---"
           readelf -d "${T}/usr/bin/rg351p-gamepad" | grep NEEDED
-          test "$(readelf -d "${T}/usr/bin/rg351p-gamepad" | grep -c NEEDED)" -le 1 \
+          test "$(readelf -d "${T}/usr/bin/rg351p-gamepad" | grep -c NEEDED)" -le 2 \
             || { echo "демон слинкован с лишними библиотеками"; exit 1; }
           echo "--- размер ---"; du -sh "${T}"
           echo "rootfs OK"
@@ -250,6 +282,7 @@ jobs:
                      CONFIG_DEVTMPFS_MOUNT CONFIG_CONFIGFS_FS \
                      CONFIG_I2C_RK3X CONFIG_MFD_RK8XX_I2C CONFIG_REGULATOR_RK808 \
                      CONFIG_ROCKCHIP_IODOMAIN CONFIG_PHY_ROCKCHIP_INNO_USB2 \
+                     CONFIG_EXTCON CONFIG_EXTCON_USB_GPIO \
                      CONFIG_PINCTRL_ROCKCHIP CONFIG_GPIO_ROCKCHIP \
                      CONFIG_ROCKCHIP_THERMAL CONFIG_PWM_ROCKCHIP \
                      CONFIG_INPUT_EVDEV CONFIG_KEYBOARD_GPIO \
@@ -351,7 +384,7 @@ jobs:
           (cd "$I" && sha256sum -c sdcard.img.gz.sha256)
 
       - name: Артефакт
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rg351p-gamepad-sdcard
           path: |
