@@ -1,0 +1,9 @@
+/output/
+/dl/
+/ccache/
+/work/
+__pycache__/
+*.pyc
+*.img
+*.img.gz
+*.sha256

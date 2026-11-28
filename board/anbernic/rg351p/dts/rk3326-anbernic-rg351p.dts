@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Anbernic RG351P — device tree для минимального «геймпад-дистрибутива».
+ *
+ * За основу взят мейнлайновый rk3326-anbernic-rg351m.dtsi (RG351P и RG351M —
+ * одна и та же плата в разных корпусах: тот же RK3326, та же панель
+ * elida,kd35t133, тот же PMIC rk817). В мейнлайне для RG351P отдельного DTS
+ * нет, а в rg351m.dtsi НЕ описаны органы управления — их добавляем здесь.
+ *
+ * Три вещи, которых нет в rg351m.dtsi и которые жизненно важны:
+ *
+ *   1. Кнопки (gpio-keys) и D-pad. Раскладка GPIO взята из vendor-DTS
+ *      rk3326-rg351mp-linux.dts (ядро 4.4 Anbernic/ArkOS, драйвер
+ *      odroidgo3-joypad) и сверена с DTS RockNIX для клона этой платы
+ *      (Powkiddy RGB20S / R36S) — GPIO совпадают один в один.
+ *
+ *   2. Аналоговые стики. Оба стика висят на ОДНОМ канале SARADC (канал 1)
+ *      через аналоговый мультиплексор: линии выбора A=GPIO3_B3, B=GPIO3_B0,
+ *      разрешение EN=GPIO3_B5 (активный низкий). В мейнлайне это выражается
+ *      связкой mux-gpio + io-channel-mux + adc-joystick.
+ *      Vendor-флаг «required for RG351MP: invert-absx, invert-absy» учтён
+ *      обратным порядком abs-range.
+ *
+ *   3. USB в режиме устройства. u2phy_otg в rg351m.dtsi стоит как disabled
+ *      (порт по умолчанию — хост), а usb20_otg не имеет dr_mode. Для геймпада
+ *      нужно ровно обратное: phy включить, контроллер перевести в peripheral.
+ */
+
+/dts-v1/;
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+#include "rockchip/rk3326-anbernic-rg351m.dtsi"
+
+/ {
+	model = "Anbernic RG351P (USB gamepad)";
+	compatible = "anbernic,rg351p", "anbernic,rg351m", "rockchip,rk3326";
+
+	/* ------------------------------------------------------------------ */
+	/* Кнопки                                                              */
+	/* ------------------------------------------------------------------ */
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&btn_pins>;
+
+		btn-dpad-up {
+			gpios = <&gpio1 RK_PB4 GPIO_ACTIVE_LOW>;
+			label = "DPAD-UP";
+			linux,code = <BTN_DPAD_UP>;
+		};
+
+		btn-dpad-down {
+			gpios = <&gpio1 RK_PB5 GPIO_ACTIVE_LOW>;
+			label = "DPAD-DOWN";
+			linux,code = <BTN_DPAD_DOWN>;
+		};
+
+		btn-dpad-left {
+			gpios = <&gpio1 RK_PB6 GPIO_ACTIVE_LOW>;
+			label = "DPAD-LEFT";
+			linux,code = <BTN_DPAD_LEFT>;
+		};
+
+		btn-dpad-right {
+			gpios = <&gpio1 RK_PB7 GPIO_ACTIVE_LOW>;
+			label = "DPAD-RIGHT";
+			linux,code = <BTN_DPAD_RIGHT>;
+		};
+
+		/* Правая кнопка — «A» (BTN_EAST), нижняя — «B» (BTN_SOUTH),
+		 * левая — «Y» (BTN_WEST), верхняя — «X» (BTN_NORTH).
+		 * Именно так их размечает vendor-DTS Anbernic. */
+		btn-a {
+			gpios = <&gpio1 RK_PA2 GPIO_ACTIVE_LOW>;
+			label = "BTN-A";
+			linux,code = <BTN_EAST>;
+		};
+
+		btn-b {
+			gpios = <&gpio1 RK_PA5 GPIO_ACTIVE_LOW>;
+			label = "BTN-B";
+			linux,code = <BTN_SOUTH>;
+		};
+
+		btn-y {
+			gpios = <&gpio1 RK_PA6 GPIO_ACTIVE_LOW>;
+			label = "BTN-Y";
+			linux,code = <BTN_WEST>;
+		};
+
+		btn-x {
+			gpios = <&gpio1 RK_PA7 GPIO_ACTIVE_LOW>;
+			label = "BTN-X";
+			linux,code = <BTN_NORTH>;
+		};
+
+		btn-thumbl {
+			gpios = <&gpio2 RK_PA2 GPIO_ACTIVE_LOW>;
+			label = "BTN-THUMBL";
+			linux,code = <BTN_THUMBL>;
+		};
+
+		btn-thumbr {
+			gpios = <&gpio2 RK_PA3 GPIO_ACTIVE_LOW>;
+			label = "BTN-THUMBR";
+			linux,code = <BTN_THUMBR>;
+		};
+
+		btn-fn {
+			gpios = <&gpio2 RK_PA4 GPIO_ACTIVE_LOW>;
+			label = "BTN-FN";
+			linux,code = <BTN_MODE>;
+		};
+
+		btn-l1 {
+			gpios = <&gpio2 RK_PA6 GPIO_ACTIVE_LOW>;
+			label = "BTN-L1";
+			linux,code = <BTN_TL>;
+		};
+
+		btn-r1 {
+			gpios = <&gpio2 RK_PA7 GPIO_ACTIVE_LOW>;
+			label = "BTN-R1";
+			linux,code = <BTN_TR>;
+		};
+
+		btn-select {
+			gpios = <&gpio3 RK_PB1 GPIO_ACTIVE_LOW>;
+			label = "BTN-SELECT";
+			linux,code = <BTN_SELECT>;
+		};
+
+		btn-r2 {
+			gpios = <&gpio3 RK_PB7 GPIO_ACTIVE_LOW>;
+			label = "BTN-R2";
+			linux,code = <BTN_TR2>;
+		};
+
+		btn-l2 {
+			gpios = <&gpio3 RK_PB2 GPIO_ACTIVE_LOW>;
+			label = "BTN-L2";
+			linux,code = <BTN_TL2>;
+		};
+
+		btn-start {
+			gpios = <&gpio3 RK_PB4 GPIO_ACTIVE_LOW>;
+			label = "BTN-START";
+			linux,code = <BTN_START>;
+		};
+
+		btn-vol-up {
+			gpios = <&gpio2 RK_PA0 GPIO_ACTIVE_LOW>;
+			label = "VOLUMEUP";
+			linux,code = <KEY_VOLUMEUP>;
+		};
+
+		btn-vol-down {
+			gpios = <&gpio2 RK_PA1 GPIO_ACTIVE_LOW>;
+			label = "VOLUMEDOWN";
+			linux,code = <KEY_VOLUMEDOWN>;
+		};
+	};
+
+	/* ------------------------------------------------------------------ */
+	/* Аналоговые стики: SARADC1 -> амукс -> 4 оси                         */
+	/* ------------------------------------------------------------------ */
+
+	/* Питание/разрешение мультиплексора. Без него все четыре оси читаются
+	 * как одно и то же значение. */
+	vcc_amux: regulator-amux-en {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_amux";
+		gpio = <&gpio3 RK_PB5 GPIO_ACTIVE_LOW>;
+		/* Полярность задаёт только флаг GPIO: с v5.0 fixed.c игнорирует
+		 * "enable-active-high" и полагается на дескриптор gpiod.
+		 * ACTIVE_LOW + всегда включён -> физический 0 = амукс разрешён. */
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	stick_mux: mux-controller {
+		compatible = "gpio-mux";
+		#mux-control-cells = <0>;
+		mux-gpios = <&gpio3 RK_PB3 GPIO_ACTIVE_LOW>,	/* amux-a */
+			    <&gpio3 RK_PB0 GPIO_ACTIVE_LOW>;	/* amux-b */
+		pinctrl-names = "default";
+		pinctrl-0 = <&amux_pins>;
+	};
+
+	adc_mux: adc-mux {
+		compatible = "io-channel-mux";
+		io-channels = <&saradc 1>;
+		io-channel-names = "parent";
+		mux-controls = <&stick_mux>;
+		channels = "left-x", "left-y", "right-x", "right-y";
+		settle-time-us = <20>;
+		/* Обязателен: iio-mux регистрируется как провайдер io-channel,
+		 * и of_iio_channel_get() разбирает ссылку по "#io-channel-cells".
+		 * Без него adc-joystick не получит каналы. */
+		#io-channel-cells = <1>;
+	};
+
+	joystick: adc-joystick {
+		compatible = "adc-joystick";
+		io-channels = <&adc_mux 0>, <&adc_mux 1>,
+			      <&adc_mux 2>, <&adc_mux 3>;
+		io-channel-names = "left-x", "left-y", "right-x", "right-y";
+		poll-interval = <10>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* invert-absx / invert-absy из vendor-DTS -> обратный диапазон */
+		axis@0 {
+			reg = <0>;
+			linux,code = <ABS_X>;
+			abs-range = <1023 0>;
+			abs-fuzz = <32>;
+			abs-flat = <32>;
+		};
+
+		axis@1 {
+			reg = <1>;
+			linux,code = <ABS_Y>;
+			abs-range = <1023 0>;
+			abs-fuzz = <32>;
+			abs-flat = <32>;
+		};
+
+		axis@2 {
+			reg = <2>;
+			linux,code = <ABS_RX>;
+			abs-range = <0 1023>;
+			abs-fuzz = <32>;
+			abs-flat = <32>;
+		};
+
+		axis@3 {
+			reg = <3>;
+			linux,code = <ABS_RY>;
+			abs-range = <0 1023>;
+			abs-fuzz = <32>;
+			abs-flat = <32>;
+		};
+	};
+};
+
+/* ---------------------------------------------------------------------- */
+/* USB: единственный порт RK3326 — только периферия (гаджет)               */
+/* ---------------------------------------------------------------------- */
+&u2phy {
+	status = "okay";
+
+	u2phy_host: host-port {
+		status = "disabled";
+	};
+
+	u2phy_otg: otg-port {
+		status = "okay";
+	};
+};
+
+&usb20_otg {
+	dr_mode = "peripheral";
+	status = "okay";
+};
+
+/* BOOST PMIC (5 В на OTG-порт для хост-режима). В режиме устройства он не
+ * нужен и вреден: консоль пыталась бы питать USB-порт компьютера.
+ * Верните эти две строки, если захотите снова использовать хост-режим. */
+&usb_midu {
+	/delete-property/ regulator-always-on;
+	/delete-property/ regulator-boot-on;
+};
+
+/* ---------------------------------------------------------------------- */
+/* Дисплей не нужен: ядро собирается без DRM, экран гасим, чтобы не жрал   */
+/* батарею и не светился белым.                                            */
+/* ---------------------------------------------------------------------- */
+&backlight {
+	status = "disabled";
+};
+
+&dsi {
+	status = "disabled";
+};
+
+&dsi_dphy {
+	status = "disabled";
+};
+
+/* Единственный видимый признак жизни — мигающий светодиод. */
+&red_green_led {
+	linux,default-trigger = "heartbeat";
+};
+
+/* ---------------------------------------------------------------------- */
+/* Pinctrl                                                                 */
+/* ---------------------------------------------------------------------- */
+&pinctrl {
+	buttons {
+		btn_pins: btn-pins {
+			rockchip,pins =
+				<1 RK_PA2 RK_FUNC_GPIO &pcfg_pull_up>,
+				<1 RK_PA5 RK_FUNC_GPIO &pcfg_pull_up>,
+				<1 RK_PA6 RK_FUNC_GPIO &pcfg_pull_up>,
+				<1 RK_PA7 RK_FUNC_GPIO &pcfg_pull_up>,
+				<1 RK_PB4 RK_FUNC_GPIO &pcfg_pull_up>,
+				<1 RK_PB5 RK_FUNC_GPIO &pcfg_pull_up>,
+				<1 RK_PB6 RK_FUNC_GPIO &pcfg_pull_up>,
+				<1 RK_PB7 RK_FUNC_GPIO &pcfg_pull_up>,
+				<2 RK_PA0 RK_FUNC_GPIO &pcfg_pull_up>,
+				<2 RK_PA1 RK_FUNC_GPIO &pcfg_pull_up>,
+				<2 RK_PA2 RK_FUNC_GPIO &pcfg_pull_up>,
+				<2 RK_PA3 RK_FUNC_GPIO &pcfg_pull_up>,
+				<2 RK_PA4 RK_FUNC_GPIO &pcfg_pull_up>,
+				<2 RK_PA6 RK_FUNC_GPIO &pcfg_pull_up>,
+				<2 RK_PA7 RK_FUNC_GPIO &pcfg_pull_up>,
+				<3 RK_PB1 RK_FUNC_GPIO &pcfg_pull_up>,
+				<3 RK_PB2 RK_FUNC_GPIO &pcfg_pull_up>,
+				<3 RK_PB4 RK_FUNC_GPIO &pcfg_pull_up>,
+				<3 RK_PB7 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+
+	amux {
+		amux_pins: amux-pins {
+			rockchip,pins =
+				<3 RK_PB0 RK_FUNC_GPIO &pcfg_pull_none>,
+				<3 RK_PB3 RK_FUNC_GPIO &pcfg_pull_none>,
+				<3 RK_PB5 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};

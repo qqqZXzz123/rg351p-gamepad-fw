@@ -1,0 +1,1 @@
+source "$BR2_EXTERNAL_RG351P_GAMEPAD_PATH/package/rg351p-gamepad/Config.in"

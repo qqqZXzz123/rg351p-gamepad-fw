@@ -1,0 +1,66 @@
+#!/bin/sh
+#
+# S90rg351p-gamepad — запуск USB HID-геймпада при загрузке.
+#
+# Отключить разово, не пересобирая образ: добавьте в bootargs слово nobridge
+# (/boot/extlinux/extlinux.conf) или запустите ядро с ним из U-Boot.
+#
+DAEMON=/usr/bin/rg351p-gamepad
+NAME=rg351p-gamepad
+PIDFILE=/var/run/rg351p-gamepad.pid
+LOG=/var/log/rg351p-gamepad.log
+
+is_running() {
+	[ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null
+}
+
+start() {
+	if grep -qw nobridge /proc/cmdline 2>/dev/null; then
+		echo "$NAME: в /proc/cmdline есть nobridge — не запускаемся"
+		return 0
+	fi
+	if is_running; then
+		echo "$NAME: уже запущен (pid $(cat "$PIDFILE"))"
+		return 0
+	fi
+	printf 'Starting %s: ' "$NAME"
+	start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" >>"$LOG" 2>&1
+	echo 'OK'
+}
+
+stop() {
+	printf 'Stopping %s: ' "$NAME"
+	if is_running; then
+		# Демон на SIGTERM разбирает гаджет и возвращает роль порта.
+		start-stop-daemon -K -p "$PIDFILE" -x "$DAEMON"
+		i=0
+		while is_running && [ "$i" -lt 20 ]; do
+			i=$((i + 1))
+			sleep 0.2 2>/dev/null || sleep 1
+		done
+		is_running && kill -9 "$(cat "$PIDFILE")" 2>/dev/null
+	fi
+	rm -f "$PIDFILE"
+	echo 'OK'
+}
+
+status() {
+	if is_running; then
+		echo "$NAME: запущен (pid $(cat "$PIDFILE"))"
+	else
+		echo "$NAME: не запущен"
+	fi
+	[ -e /dev/hidg0 ] && echo "  /dev/hidg0: есть" || echo "  /dev/hidg0: нет"
+	for u in /sys/class/udc/*; do
+		[ -e "$u" ] || continue
+		echo "  UDC: $(basename "$u")"
+	done
+}
+
+case "$1" in
+	start)   start ;;
+	stop)    stop ;;
+	restart) stop; sleep 1; start ;;
+	status)  status ;;
+	*)       echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac

@@ -1,0 +1,373 @@
+name: RG351P gamepad image
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      buildroot_version:
+        description: 'Тег Buildroot (пусто = значение из env.BUILDROOT_VERSION)'
+        required: false
+        default: ''
+
+concurrency:
+  group: rg351p-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Единственная версия, не берущаяся из configs/rg351p_defconfig.
+  # Версии ядра и u-boot шаг проверок читает прямо из defconfig.
+  BUILDROOT_VERSION: '2026.08.2'
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Быстрые проверки (3-5 минут): ловят большинство ошибок до долгой сборки.
+  # --------------------------------------------------------------------------
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: gamepad_desc.h совпадает с генератором
+        run: |
+          ./tools/gen-gamepad-desc.sh > /tmp/desc.h
+          diff -u package/rg351p-gamepad/gamepad_desc.h /tmp/desc.h || {
+            echo '::error::package/rg351p-gamepad/gamepad_desc.h устарел.'
+            echo 'Запустите: ./tools/gen-gamepad-desc.sh > package/rg351p-gamepad/gamepad_desc.h'
+            exit 1
+          }
+          echo "GAMEPAD_REPORT_DESC_LEN = $(sed -n 's/.*GAMEPAD_REPORT_DESC_LEN //p' /tmp/desc.h)"
+          echo "GAMEPAD_REPORT_LEN      = $(sed -n 's/.*GAMEPAD_REPORT_LEN //p' /tmp/desc.h)"
+
+      - name: Демон собирается хостовым gcc без предупреждений
+        run: |
+          gcc -O2 -Wall -Wextra -Werror -std=gnu11 \
+              -Ipackage/rg351p-gamepad \
+              -o /tmp/rg351p-gamepad package/rg351p-gamepad/rg351p-gamepad.c
+          /tmp/rg351p-gamepad -h
+          /tmp/rg351p-gamepad -d -w 0 -M package/rg351p-gamepad/rg351p-gamepad.conf || true
+
+      - name: Синтаксис скриптов
+        run: |
+          bash -n build.sh
+          bash -n tools/gen-gamepad-desc.sh
+          bash -n board/anbernic/rg351p/post-build.sh
+          bash -n board/anbernic/rg351p/post-image.sh
+          sh -n package/rg351p-gamepad/S90rg351p-gamepad
+
+      - name: Конфиг маппинга согласован с C-кодом
+        run: python3 tests/test_conf.py
+
+      - name: E2E - uinput -> демон -> HID-отчёт
+        run: sudo -n python3 tests/test_c_daemon.py
+
+      - name: Внешние версии и файлы существуют
+        run: |
+          set -e
+          D=configs/rg351p_defconfig
+          get() { sed -n "s|^$1=||p" "$D" | tr -d '"'; }
+          BR="${{ github.event.inputs.buildroot_version || env.BUILDROOT_VERSION }}"
+          KV=$(get BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE)
+          UV=$(get BR2_TARGET_UBOOT_CUSTOM_VERSION_VALUE)
+          UBD=$(get BR2_TARGET_UBOOT_BOARD_DEFCONFIG)
+          BL31=$(get BR2_PACKAGE_ROCKCHIP_RKBIN_BL31_FILENAME)
+          [ -n "$KV" ] && [ -n "$UV" ] && [ -n "$BL31" ] || {
+            echo "не удалось разобрать версии из $D"; exit 1; }
+
+          echo "Buildroot $BR | ядро $KV | u-boot $UV ($UBD) | BL31 $BL31"
+
+          # 1. Архив ядра существует на kernel.org
+          curl -sfI "https://cdn.kernel.org/pub/linux/kernel/v${KV%%.*}.x/linux-${KV}.tar.xz" \
+            >/dev/null || { echo "::error::нет linux-${KV}.tar.xz на cdn.kernel.org"; exit 1; }
+
+          # 2. Defconfig u-boot существует в нужном теге
+          curl -sfI "https://raw.githubusercontent.com/u-boot/u-boot/v${UV}/configs/${UBD}_defconfig" \
+            >/dev/null || { echo "::error::в u-boot v${UV} нет configs/${UBD}_defconfig"; exit 1; }
+
+          # 3. BL31 лежит именно в том коммите rkbin, который закрепил Buildroot
+          RKSHA=$(curl -sfL "https://gitlab.com/buildroot.org/buildroot/-/raw/${BR}/package/rockchip-rkbin/rockchip-rkbin.mk" \
+                  | sed -n "s/^ROCKCHIP_RKBIN_VERSION = //p")
+          [ -n "$RKSHA" ] || { echo "::error::не удалось узнать ROCKCHIP_RKBIN_VERSION"; exit 1; }
+          echo "rkbin закреплён на ${RKSHA}"
+          curl -sfI "https://raw.githubusercontent.com/rockchip-linux/rkbin/${RKSHA}/${BL31}" \
+            >/dev/null || {
+              echo "::error::rkbin@${RKSHA:0:12} не содержит ${BL31}."
+              echo "Посмотрите список: https://github.com/rockchip-linux/rkbin/tree/${RKSHA}/bin/rk33"
+              exit 1; }
+
+          # 4. DTSI-основа существует в выбранном ядре
+          curl -sfI "https://raw.githubusercontent.com/gregkh/linux/v${KV}/arch/arm64/boot/dts/rockchip/rk3326-anbernic-rg351m.dtsi" \
+            >/dev/null || { echo "::error::в ядре ${KV} нет rk3326-anbernic-rg351m.dtsi"; exit 1; }
+          echo "все внешние версии и файлы на месте"
+
+      - name: Device tree компилируется и корректен
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends device-tree-compiler
+          # Нужны ровно те заголовки и dtsi того ядра, что будет собирать Buildroot.
+          KV=$(sed -n 's/^BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE=//p' \
+                 "${GITHUB_WORKSPACE}/configs/rg351p_defconfig" | tr -d '"')
+          [ -n "$KV" ] || { echo "не удалось прочитать версию ядра из defconfig"; exit 1; }
+          mkdir -p /tmp/kdt && cd /tmp/kdt
+          git clone --quiet --depth 1 --filter=blob:none --sparse \
+            --branch "v${KV}" https://github.com/gregkh/linux.git linux
+          cd linux
+          git sparse-checkout set arch/arm64/boot/dts/rockchip include/dt-bindings
+
+          cpp -nostdinc -I include -I arch/arm64/boot/dts -undef -D__DTS__ \
+            -x assembler-with-cpp \
+            "${GITHUB_WORKSPACE}/board/anbernic/rg351p/dts/rk3326-anbernic-rg351p.dts" \
+            -o /tmp/kdt/board.pp
+          dtc -I dts -O dtb -o /tmp/kdt/board.dtb /tmp/kdt/board.pp 2>/tmp/kdt/dtc.log || \
+            { cat /tmp/kdt/dtc.log; exit 1; }
+          # Предупреждения из наших файлов - тоже ошибка
+          if grep -q "rk3326-anbernic-rg351p.dts" /tmp/kdt/dtc.log; then
+            echo "::warning::dtc выдал предупреждения по нашему DTS:"; cat /tmp/kdt/dtc.log
+            grep "rk3326-anbernic-rg351p.dts" /tmp/kdt/dtc.log && exit 1
+          fi
+          echo "DTB собран: $(stat -c %s /tmp/kdt/board.dtb) байт"
+
+          dtc -I dtb -O dts -o /tmp/kdt/board.out.dts /tmp/kdt/board.dtb 2>/dev/null
+          O=/tmp/kdt/board.out.dts
+
+          need() { grep -q "$1" "$O" || { echo "НЕТ: $1"; exit 1; }; }
+          need 'dr_mode = "peripheral"'
+          need 'adc-joystick'
+          need 'io-channel-mux'
+          need 'gpio-mux'
+          need 'gpio-keys'
+
+          awk '/otg-port/,/};/' "$O" | grep -q 'status = "okay"' \
+            || { echo "u2phy otg-port не в okay"; exit 1; }
+          awk '/host-port/,/};/' "$O" | grep -q 'status = "disabled"' \
+            || { echo "u2phy host-port не отключён"; exit 1; }
+          awk '/adc-mux \{/,/\};/' "$O" | grep -q '#io-channel-cells = <0x01>' \
+            || { echo "adc-mux без #io-channel-cells - iio-mux не заработает"; exit 1; }
+          # BOOST (usb_midu) не должен быть always-on, иначе консоль будет
+          # подавать 5 В навстречу порту ПК.
+          if awk '/BOOST \{/,/\};/' "$O" | grep -q 'always-on'; then
+            echo "usb_midu снова always-on: будет подавать 5 В в ПК"; exit 1
+          fi
+
+          # 19 кнопок + 4 оси стиков
+          N=$(grep -c 'linux,code' "$O")
+          [ "$N" = "23" ] || { echo "ожидалось 23 linux,code, найдено $N"; exit 1; }
+          echo "DTS OK: $N узлов ввода, USB в режиме периферии"
+
+  # --------------------------------------------------------------------------
+  # Полная сборка образа Buildroot'ом.
+  # --------------------------------------------------------------------------
+  build:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      BR_DIR: buildroot
+      OUT: ${{ github.workspace }}/output
+      DL: ${{ github.workspace }}/dl
+      CCH: ${{ github.workspace }}/ccache
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Зависимости хоста
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git wget cpio unzip rsync bc file patch perl \
+            tar bzip2 gzip xz-utils zstd libncurses-dev python3 python3-dev \
+            python3-setuptools python3-pyelftools libssl-dev swig \
+            device-tree-compiler
+
+      - name: Кэш загрузок и ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            dl
+            ccache
+          key: br-${{ env.BUILDROOT_VERSION }}-${{ hashFiles('configs/rg351p_defconfig', 'board/**', 'package/**') }}
+          restore-keys: |
+            br-${{ env.BUILDROOT_VERSION }}-
+
+      - name: Клонировать Buildroot
+        run: |
+          VER="${{ github.event.inputs.buildroot_version || env.BUILDROOT_VERSION }}"
+          echo "Buildroot: ${VER}"
+          git clone --quiet --depth 1 --branch "${VER}" \
+            https://gitlab.com/buildroot.org/buildroot.git "${BR_DIR}"
+
+      - name: Конфигурация (rg351p_defconfig)
+        run: |
+          make -C "${BR_DIR}" \
+            BR2_EXTERNAL="${GITHUB_WORKSPACE}" O="${OUT}" \
+            BR2_DL_DIR="${DL}" BR2_CCACHE_DIR="${CCH}" \
+            rg351p_defconfig
+          echo "--- ключевые опции получившегося .config ---"
+          grep -E "^BR2_PACKAGE_RG351P_GAMEPAD|^BR2_TARGET_ROCKCHIP_RKBIN_BL31_FILENAME|^BR2_TARGET_UBOOT_(BOARD_DEFCONFIG|CUSTOM_VERSION_VALUE)|^BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE|^BR2_LINUX_KERNEL_CUSTOM_DTS_PATH|^BR2_ROOTFS_POST_(BUILD|IMAGE)_SCRIPT" \
+            "${OUT}/.config"
+
+      - name: Сборка
+        run: |
+          make -C "${BR_DIR}" \
+            BR2_EXTERNAL="${GITHUB_WORKSPACE}" O="${OUT}" \
+            BR2_DL_DIR="${DL}" BR2_CCACHE_DIR="${CCH}" \
+            -j"$(nproc)"
+
+      - name: Проверить содержимое rootfs
+        run: |
+          set -e
+          T="${OUT}/target"
+          for f in boot/Image \
+                   boot/rk3326-anbernic-rg351p.dtb \
+                   boot/extlinux/extlinux.conf \
+                   usr/bin/rg351p-gamepad \
+                   etc/rg351p-gamepad.conf \
+                   etc/init.d/S90rg351p-gamepad \
+                   etc/inittab; do
+            test -e "${T}/${f}" || { echo "В ROOTFS НЕТ: ${f}"; exit 1; }
+          done
+          # Ядро собрано без CONFIG_MODULES - модулей быть не должно
+          if [ -d "${T}/lib/modules" ]; then
+            echo "В rootfs появились модули ядра - проверьте linux.fragment"; exit 1
+          fi
+          # Демон должен зависеть только от libc
+          echo "--- NEEDED: ---"
+          readelf -d "${T}/usr/bin/rg351p-gamepad" | grep NEEDED
+          test "$(readelf -d "${T}/usr/bin/rg351p-gamepad" | grep -c NEEDED)" -le 1 \
+            || { echo "демон слинкован с лишними библиотеками"; exit 1; }
+          echo "--- размер ---"; du -sh "${T}"
+          echo "rootfs OK"
+
+      - name: Проверить конфигурацию ядра
+        run: |
+          set -e
+          KD=$(ls -d "${OUT}"/build/linux-* | head -1)
+          [ -n "$KD" ] || { echo "каталог сборки ядра не найден"; exit 1; }
+          echo "ядро: $KD"
+          C="${KD}/.config"
+          for opt in CONFIG_ARM64 CONFIG_ARCH_ROCKCHIP \
+                     CONFIG_MMC_DW_ROCKCHIP CONFIG_EXT4_FS CONFIG_EFI_PARTITION \
+                     CONFIG_DEVTMPFS_MOUNT CONFIG_CONFIGFS_FS \
+                     CONFIG_I2C_RK3X CONFIG_MFD_RK8XX_I2C CONFIG_REGULATOR_RK808 \
+                     CONFIG_ROCKCHIP_IODOMAIN CONFIG_PHY_ROCKCHIP_INNO_USB2 \
+                     CONFIG_PINCTRL_ROCKCHIP CONFIG_GPIO_ROCKCHIP \
+                     CONFIG_ROCKCHIP_THERMAL CONFIG_PWM_ROCKCHIP \
+                     CONFIG_INPUT_EVDEV CONFIG_KEYBOARD_GPIO \
+                     CONFIG_IIO CONFIG_ROCKCHIP_SARADC CONFIG_MULTIPLEXER \
+                     CONFIG_MUX_GPIO CONFIG_IIO_MUX CONFIG_JOYSTICK_ADC \
+                     CONFIG_LEDS_GPIO CONFIG_USB_DWC2 CONFIG_USB_DWC2_DUAL_ROLE \
+                     CONFIG_USB_ROLE_SWITCH CONFIG_USB_GADGET \
+                     CONFIG_USB_LIBCOMPOSITE CONFIG_USB_CONFIGFS \
+                     CONFIG_USB_CONFIGFS_F_HID CONFIG_USB_F_HID \
+                     CONFIG_SERIAL_8250_CONSOLE; do
+            grep -q "^${opt}=y" "$C" || { echo "НЕ ВКЛЮЧЕНО: ${opt}"; exit 1; }
+          done
+          for opt in CONFIG_MODULES CONFIG_DRM CONFIG_SOUND CONFIG_WLAN CONFIG_BT; do
+            if grep -q "^${opt}=y" "$C"; then echo "ДОЛЖНО БЫТЬ ВЫКЛЮЧЕНО: ${opt}"; exit 1; fi
+          done
+          grep -q "^# CONFIG_MODULES is not set" "$C" \
+            || { echo "CONFIG_MODULES не выключен"; exit 1; }
+          echo "конфигурация ядра OK"
+
+      - name: Проверить конфигурацию U-Boot
+        run: |
+          set -e
+          UD=$(ls -d "${OUT}"/build/uboot-* | head -1)
+          [ -n "$UD" ] || { echo "каталог сборки u-boot не найден"; exit 1; }
+          echo "u-boot: $UD"
+          C="${UD}/.config"
+          for opt in CONFIG_ROCKCHIP_PX30 CONFIG_TARGET_ODROID_GO2 \
+                     CONFIG_SPL_ATF CONFIG_ENV_IS_NOWHERE CONFIG_USE_BOOTCOMMAND \
+                     CONFIG_CMD_BOOTI CONFIG_CMD_SYSBOOT CONFIG_CMD_EXT4 \
+                     CONFIG_CMD_FS_GENERIC CONFIG_CMD_PART CONFIG_FS_EXT4 \
+                     CONFIG_PARTITION_TYPE_GUID CONFIG_MMC_DW_ROCKCHIP \
+                     CONFIG_SPL_LOAD_FIT; do
+            grep -q "^${opt}=y" "$C" || { echo "НЕ ВКЛЮЧЕНО в u-boot: ${opt}"; exit 1; }
+          done
+          grep -q "^CONFIG_OF_UPSTREAM=y" "$C" \
+            || echo "::warning::CONFIG_OF_UPSTREAM не включён - DT берётся из дерева u-boot, а не из dts/upstream"
+          # Фрагмент должен был отменить env на диске, иначе saveenv испортит GPT
+          if grep -q "^CONFIG_ENV_IS_IN_MMC=y" "$C"; then
+            echo "CONFIG_ENV_IS_IN_MMC не выключен фрагментом"; exit 1
+          fi
+          # и применить нашу команду загрузки
+          grep -q "sysboot mmc 0:1 any" "$C" \
+            || { echo "CONFIG_BOOTCOMMAND из фрагмента не применился"; exit 1; }
+          grep -q "rk3326-anbernic-rg351p.dtb" "$C" \
+            || { echo "в BOOTCOMMAND нет имени нашего DTB"; exit 1; }
+          # binman должен был дать единый образ
+          test -f "${UD}/u-boot-rockchip.bin" || { echo "нет u-boot-rockchip.bin в $UD"; exit 1; }
+          test -f "${UD}/u-boot.itb" || echo "предупреждение: нет u-boot.itb (проверьте SPL_PAD_TO)"
+          echo "конфигурация u-boot OK"
+
+      - name: Фрагменты конфигурации применились полностью
+        run: |
+          set -e
+          # merge_config.sh молча выбрасывает символы, которых нет в Kconfig,
+          # поэтому сверяем каждую строку фрагмента с итоговым .config.
+          KD=$(ls -d "${OUT}"/build/linux-* | head -1)
+          UD=$(ls -d "${OUT}"/build/uboot-* | head -1)
+
+          verify() {
+            frag="$1"; cfg="$2"; what="$3"; bad=0
+            echo "--- $what ---"
+            while IFS= read -r line; do
+              case "$line" in
+                CONFIG_*=*)
+                  sym="${line%%=*}"; want="${line#*=}"
+                  got=$(sed -n "s|^${sym}=||p" "$cfg" | head -1)
+                  if [ -z "$got" ]; then
+                    echo "НЕТ В КОНФИГЕ: $sym (ожидалось $want)"; bad=1
+                  elif [ "$got" != "$want" ]; then
+                    echo "РАСХОЖДЕНИЕ: $sym = $got (во фрагменте $want)"; bad=1
+                  fi ;;
+                "# CONFIG_"*" is not set")
+                  sym=$(echo "$line" | sed 's/^# \(CONFIG_[A-Z0-9_]*\) is not set$/\1/')
+                  if grep -q "^${sym}=" "$cfg"; then
+                    echo "ДОЛЖНО БЫТЬ ВЫКЛЮЧЕНО, но включено: $sym"; bad=1
+                  fi ;;
+              esac
+            done < <(grep -E "^(CONFIG_|# CONFIG_)" "$frag")
+            return $bad
+          }
+
+          rc=0
+          verify board/anbernic/rg351p/linux.fragment "${KD}/.config" "ядро" || rc=1
+          verify board/anbernic/rg351p/uboot.fragment "${UD}/.config" "u-boot" || rc=1
+          [ $rc -eq 0 ] || { echo "фрагменты применились не полностью"; exit 1; }
+          echo "все символы из фрагментов присутствуют в итоговых .config"
+
+      - name: Проверить образ SD-карты
+        run: |
+          set -e
+          I="${OUT}/images"
+          ls -l "$I"
+          file "${I}/sdcard.img"
+          fdisk -l "${I}/sdcard.img"
+          test -s "${I}/u-boot-rockchip.bin" || { echo "нет u-boot-rockchip.bin"; exit 1; }
+          echo "u-boot-rockchip.bin: $(stat -c %s "${I}/u-boot-rockchip.bin") байт"
+          # Первый сектор образа не должен быть пустым - там idbloader
+          head -c 32768 "${I}/sdcard.img" | tail -c 512 | od -An -tx1 -N16
+          (cd "$I" && sha256sum -c sdcard.img.gz.sha256)
+
+      - name: Артефакт
+        uses: actions/upload-artifact@v4
+        with:
+          name: rg351p-gamepad-sdcard
+          path: |
+            output/images/sdcard.img.gz
+            output/images/sdcard.img.gz.sha256
+            output/images/rk3326-anbernic-rg351p.dtb
+            output/images/u-boot-rockchip.bin
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Диагностический лог при ошибке
+        if: failure()
+        run: |
+          echo "=== конец лога сборки ==="
+          find "${OUT}" -maxdepth 3 -name "build.log" -exec echo "--- {} ---" \; -exec tail -n 60 {} \; 2>/dev/null | tail -200
+          echo "=== каталоги сборки ==="
+          ls -1 "${OUT}/build" 2>/dev/null
+          echo "=== output/images ==="
+          ls -l "${OUT}/images" 2>/dev/null

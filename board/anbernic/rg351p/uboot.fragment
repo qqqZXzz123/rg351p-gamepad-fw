@@ -1,0 +1,54 @@
+# ===========================================================================
+# Фрагмент конфигурации U-Boot для rg351p_defconfig.
+#
+# База — configs/odroid-go2_defconfig (единственная плата RK3326 в мейнлайновом
+# U-Boot). Его device tree описывает SoC-уровень (sdmmc, cru, pmic rk817, uart)
+# и для загрузки Linux годится; DTB для ядра грузим с диска свой.
+#
+# BL31 приходит из rkbin (BR2_PACKAGE_ROCKCHIP_RKBIN_BL31_FILENAME), Buildroot
+# сам передаёт его в сборку как BL31=..., а binman подставляет в u-boot.itb
+# через -a atf-bl31-path=${BL31} (fit,operation = "split-elf", поэтому нужен
+# именно .elf).
+#
+# TPL не подменяем: для PX30/RK3326 в U-Boot есть открытый драйвер DRAM
+# (drivers/ram/rockchip/sdram_px30.c), поэтому CONFIG_ROCKCHIP_EXTERNAL_TPL
+# включать НЕ нужно — в отличие от RK3588/RK3568.
+# ===========================================================================
+
+# --- Среда (env) -------------------------------------------------------------
+# По умолчанию у odroid-go2 ENV_IS_IN_MMC c ENV_OFFSET=0x4000, а это попадает
+# в область таблицы разделов GPT (LBA 2..33 = 0x400..0x4400): saveenv испортил
+# бы разметку. Образу env на диске не нужна вообще — всегда используем
+# встроенное окружение, собранное из CONFIG_BOOTCOMMAND ниже.
+# CONFIG_ENV_IS_IN_MMC is not set
+CONFIG_ENV_IS_NOWHERE=y
+
+# --- Команда загрузки ---------------------------------------------------------
+# ВАЖНО: на этой плате нет ни bootstd, ни distro_bootcmd. PX30/RK3326 в
+# arch/arm/mach-rockchip/Kconfig не делает "imply BOOTSTD_FULL", а
+# CFG_EXTRA_ENV_SETTINGS в include/configs/px30_common.h не подключает BOOTENV,
+# поэтому "run distro_bootcmd" здесь просто не определён. Вместо него берём
+# extlinux через команду sysboot (CONFIG_CMD_SYSBOOT) и подстраховываемся
+# явной загрузкой.
+#
+# Адреса — штатные для PX30/RK3326 (include/configs/px30_common.h):
+#   pxefile_addr_r=0x00600000  kernel_addr_r=0x02080000  fdt_addr_r=0x01e00000
+# Синтаксис sysboot в v2025.07:
+#   sysboot [-p] <интерфейс> <устройство[:раздел]> <тип ФС> <адрес> <конфиг>
+#
+# На odroid-go2 SD-карта это mmc0 (aliases mmc0 = &sdmmc), но BOOT_TARGETS в
+# rockchip-common.h перечисляет "mmc1 mmc0 ...", поэтому пробуем оба номера.
+CONFIG_USE_BOOTCOMMAND=y
+CONFIG_BOOTCOMMAND="setenv bootargs console=ttyS2,115200 earlycon root=PARTLABEL=rootfs rootwait rw; sysboot mmc 0:1 any ${pxefile_addr_r} /boot/extlinux/extlinux.conf; sysboot mmc 1:1 any ${pxefile_addr_r} /boot/extlinux/extlinux.conf; load mmc 0:1 0x02080000 /boot/Image; load mmc 0:1 0x01e00000 /boot/rk3326-anbernic-rg351p.dtb; booti 0x02080000 - 0x01e00000; load mmc 1:1 0x02080000 /boot/Image; load mmc 1:1 0x01e00000 /boot/rk3326-anbernic-rg351p.dtb; booti 0x02080000 - 0x01e00000"
+CONFIG_BOOTDELAY=2
+
+# --- Команды и файловые системы ----------------------------------------------
+# В odroid-go2_defconfig выключены CMD_BOOTD/CMD_ELF/CMD_IMI/CMD_XIMG и нет ни
+# ext4, ни универсальной load — добавляем то, что нужно для загрузки Linux.
+CONFIG_CMD_BOOTI=y
+CONFIG_CMD_SYSBOOT=y
+CONFIG_CMD_EXT4=y
+CONFIG_CMD_FS_GENERIC=y
+CONFIG_CMD_PART=y
+CONFIG_FS_EXT4=y
+CONFIG_PARTITION_TYPE_GUID=y

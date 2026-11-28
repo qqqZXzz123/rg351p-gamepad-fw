@@ -1,0 +1,102 @@
+###############################################################################
+# rg351p_defconfig — минимальный дистрибутив для Anbernic RG351P (RK3326),
+# единственная задача которого: работать USB HID-геймпадом для ПК.
+#
+# Сборка:
+#   make BR2_EXTERNAL=$PWD rg351p_defconfig
+#   make BR2_EXTERNAL=$PWD
+# (или ./build.sh — он сам склонирует Buildroot нужной версии)
+#
+# Результат: output/images/sdcard.img
+###############################################################################
+
+# --- Архитектура и тулчейн ---------------------------------------------------
+# RK3326 = 4x Cortex-A35, arm64. Внешний тулчейн Arm (тот же, что использует
+# configs/engicam_px30_core_defconfig — PX30/RK3326 одно семейство).
+BR2_aarch64=y
+BR2_cortex_a35=y
+BR2_TOOLCHAIN_EXTERNAL=y
+BR2_TOOLCHAIN_EXTERNAL_ARM_AARCH64=y
+BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_6_12=y
+
+# --- Общие настройки системы -------------------------------------------------
+BR2_TARGET_GENERIC_HOSTNAME="rg351p-gamepad"
+BR2_TARGET_GENERIC_ISSUE="Anbernic RG351P as USB HID gamepad (minimal Buildroot)"
+# Консоль на UART2 (единственный способ посмотреть лог — нужны тест-поинты).
+BR2_TARGET_GENERIC_GETTY_PORT="ttyS2"
+BR2_TARGET_GENERIC_GETTY_BAUDRATE_115200=y
+# Устройства создаёт devtmpfs в ядре — ни udev, ни mdev не нужны.
+BR2_ROOTFS_DEVICE_CREATION_STATIC=y
+
+BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_RG351P_GAMEPAD_PATH)/board/anbernic/rg351p/post-build.sh"
+BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_RG351P_GAMEPAD_PATH)/board/anbernic/rg351p/post-image.sh"
+
+# --- Ядро ---------------------------------------------------------------------
+# Мейнлайн 6.12.x (LTS). В нём есть rk3326-anbernic-rg351m.dtsi — основа нашего
+# собственного DTS для RG351P.
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.12.22"
+# Формат бинарника — Image (для aarch64 это и так выбор по умолчанию, но
+# фиксируем явно: на него завязаны genimage-проверка и CONFIG_BOOTCOMMAND).
+BR2_LINUX_KERNEL_IMAGE=y
+BR2_LINUX_KERNEL_USE_ARCH_DEFAULT_CONFIG=y
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_RG351P_GAMEPAD_PATH)/board/anbernic/rg351p/linux.fragment"
+BR2_LINUX_KERNEL_DTS_SUPPORT=y
+BR2_LINUX_KERNEL_CUSTOM_DTS_PATH="$(BR2_EXTERNAL_RG351P_GAMEPAD_PATH)/board/anbernic/rg351p/dts/rk3326-anbernic-rg351p.dts"
+BR2_LINUX_KERNEL_INSTALL_TARGET=y
+BR2_LINUX_KERNEL_NEEDS_HOST_OPENSSL=y
+
+# --- Корневая ФС --------------------------------------------------------------
+# Одна ext4-партиция: всё (ядро, dtb, init, демон) внутри неё.
+BR2_TARGET_ROOTFS_EXT2=y
+BR2_TARGET_ROOTFS_EXT2_4=y
+BR2_TARGET_ROOTFS_EXT2_SIZE="64M"
+
+# --- Проприетарные блобы Rockchip --------------------------------------------
+# В мейнлайновом ARM Trusted Firmware НЕТ платформы rk3326 (есть только px30),
+# поэтому BL31 берём готовым из rkbin. TPL/DDR не нужен: в u-boot есть открытый
+# драйвер DRAM drivers/ram/rockchip/sdram_px30.c (PX30/RK3326).
+#
+# ВНИМАНИЕ: имя файла зависит от коммита rkbin, закреплённого в Buildroot
+# (ROCKCHIP_RKBIN_VERSION в package/rockchip-rkbin/rockchip-rkbin.mk).
+# Для 2026.08.x это f43a462e7a14, где лежит rk3326_bl31_v1.34.elf.
+# Шаг CI «BL31 из rkbin существует» проверяет это при каждой сборке.
+BR2_PACKAGE_ROCKCHIP_RKBIN=y
+BR2_PACKAGE_ROCKCHIP_RKBIN_BL31_FILENAME="bin/rk33/rk3326_bl31_v1.34.elf"
+
+# --- U-Boot -------------------------------------------------------------------
+# Единственная плата RK3326 в мейнлайновом u-boot — ODROID-GO Advance. Её DT
+# описывает только SoC-уровень (sdmmc, cru, pmic, uart) и годится для загрузки;
+# DTB для Linux мы грузим с диска свой (rk3326-anbernic-rg351p.dtb).
+# Результат сборки — u-boot-rockchip.bin (idbloader.img + u-boot.itb),
+# пишется genimage'ом по смещению 32K.
+BR2_TARGET_UBOOT=y
+BR2_TARGET_UBOOT_BUILD_SYSTEM_KCONFIG=y
+BR2_TARGET_UBOOT_CUSTOM_VERSION=y
+BR2_TARGET_UBOOT_CUSTOM_VERSION_VALUE="2025.07"
+BR2_TARGET_UBOOT_BOARD_DEFCONFIG="odroid-go2"
+BR2_TARGET_UBOOT_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_RG351P_GAMEPAD_PATH)/board/anbernic/rg351p/uboot.fragment"
+BR2_TARGET_UBOOT_USE_BINMAN=y
+BR2_TARGET_UBOOT_NEEDS_DTC=y
+BR2_TARGET_UBOOT_NEEDS_PYLIBFDT=y
+BR2_TARGET_UBOOT_NEEDS_PYELFTOOLS=y
+BR2_TARGET_UBOOT_NEEDS_OPENSSL=y
+BR2_TARGET_UBOOT_NEEDS_GNUTLS=y
+BR2_TARGET_UBOOT_NEEDS_UTIL_LINUX=y
+BR2_TARGET_UBOOT_NEEDS_ROCKCHIP_RKBIN=y
+BR2_TARGET_UBOOT_FORMAT_CUSTOM=y
+BR2_TARGET_UBOOT_FORMAT_CUSTOM_NAME="u-boot-rockchip.bin"
+
+# --- Наш демон -----------------------------------------------------------------
+BR2_PACKAGE_RG351P_GAMEPAD=y
+
+# --- Сборка -------------------------------------------------------------------
+# ccache ускоряет повторные сборки (в CI кэшируется каталог из BR2_CCACHE_DIR).
+BR2_CCACHE=y
+
+# --- Хост-инструменты ----------------------------------------------------------
+BR2_PACKAGE_HOST_DOSFSTOOLS=y
+BR2_PACKAGE_HOST_DTC=y
+BR2_PACKAGE_HOST_GENIMAGE=y
+BR2_PACKAGE_HOST_MTOOLS=y
