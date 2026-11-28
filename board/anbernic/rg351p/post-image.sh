@@ -11,7 +11,9 @@ GENIMAGE_CFG="${BOARD_DIR}/genimage.cfg"
 : "${BINARIES_DIR:?BINARIES_DIR не задан}"
 : "${BUILD_DIR:?BUILD_DIR не задан}"
 
-for f in u-boot-rockchip.bin rootfs.ext4 Image rk3326-anbernic-rg351p.dtb; do
+# rootfs.ext2 - настоящий файл (Buildroot всегда зовёт его так, даже для ext4;
+# rootfs.ext4 - лишь симлинк, создаваемый хуком ROOTFS_EXT2_SYMLINK).
+for f in u-boot-rockchip.bin rootfs.ext2 Image rk3326-anbernic-rg351p.dtb; do
 	if [ ! -e "${BINARIES_DIR}/${f}" ]; then
 		echo "post-image: в ${BINARIES_DIR} нет ${f}" >&2
 		exit 1

@@ -184,12 +184,13 @@ jobs:
   build:
     needs: check
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 420
     env:
       BR_DIR: buildroot
       OUT: ${{ github.workspace }}/output
       DL: ${{ github.workspace }}/dl
       CCH: ${{ github.workspace }}/ccache
+      LOG: /tmp/br-build.log
     steps:
       - uses: actions/checkout@v7
 
@@ -210,9 +211,13 @@ jobs:
             tar bzip2 gzip xz-utils zstd libncurses-dev python3 python3-dev \
             python3-setuptools python3-pyelftools libssl-dev swig \
             device-tree-compiler
+          echo "=== диск до сборки ==="; df -h "$GITHUB_WORKSPACE" /tmp; nproc; free -g | head -2
 
-      - name: Кэш загрузок и ccache
-        uses: actions/cache@v6
+      # restore/save раздельно: кэш загрузок (~2 ГБ: тулчейн, ядро, rkbin)
+      # сохраняется даже если сборка упала, иначе каждый повтор качает всё заново.
+      - name: Восстановить кэш загрузок и ccache
+        id: cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             dl
@@ -230,20 +235,59 @@ jobs:
 
       - name: Конфигурация (rg351p_defconfig)
         run: |
+          set -o pipefail
           make -C "${BR_DIR}" \
             BR2_EXTERNAL="${GITHUB_WORKSPACE}" O="${OUT}" \
             BR2_DL_DIR="${DL}" BR2_CCACHE_DIR="${CCH}" \
             rg351p_defconfig
           echo "--- ключевые опции получившегося .config ---"
-          grep -E "^BR2_PACKAGE_RG351P_GAMEPAD|^BR2_PACKAGE_ROCKCHIP_RKBIN_BL31_FILENAME|^BR2_TARGET_UBOOT_(BOARD_DEFCONFIG|CUSTOM_VERSION_VALUE)|^BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE|^BR2_LINUX_KERNEL_CUSTOM_DTS_PATH|^BR2_ROOTFS_POST_(BUILD|IMAGE)_SCRIPT" \
-            "${OUT}/.config"
-
-      - name: Сборка
-        run: |
+          grep -E "^BR2_PACKAGE_RG351P_GAMEPAD|^BR2_PACKAGE_ROCKCHIP_RKBIN_BL31_FILENAME|^BR2_TARGET_UBOOT_(BOARD_DEFCONFIG|CUSTOM_VERSION_VALUE)|^BR2_LINUX_KERNEL_(CUSTOM_VERSION_VALUE|CUSTOM_DTS_PATH|IMAGE)|^BR2_ROOTFS_POST_(BUILD|IMAGE)_SCRIPT|^BR2_CCACHE" \
+            "${OUT}/.config" || true
+          echo "--- предупреждения о несуществующих символах (если есть) ---"
           make -C "${BR_DIR}" \
             BR2_EXTERNAL="${GITHUB_WORKSPACE}" O="${OUT}" \
             BR2_DL_DIR="${DL}" BR2_CCACHE_DIR="${CCH}" \
-            -j"$(nproc)"
+            olddefconfig 2>&1 | tee -a "${LOG}"
+
+      # ----------------------------------------------------------------------
+      # Сборка разбита на этапы: по имени упавшего шага сразу видно, что сломалось.
+      # Весь вывод пишется в ${LOG} (pipefail обязателен, иначе tee съест код возврата).
+      # ----------------------------------------------------------------------
+      - name: 'Сборка 1/4: блобы Rockchip (rkbin)'
+        run: |
+          set -o pipefail
+          make -C "${BR_DIR}" BR2_EXTERNAL="${GITHUB_WORKSPACE}" O="${OUT}" \
+            BR2_DL_DIR="${DL}" BR2_CCACHE_DIR="${CCH}" -j"$(nproc)" \
+            rockchip-rkbin 2>&1 | tee -a "${LOG}"
+          ls -l "${OUT}/images"/rk3326_bl31* 2>/dev/null || echo "BL31 в images не появился"
+          df -h "$GITHUB_WORKSPACE" | tail -1
+
+      - name: 'Сборка 2/4: U-Boot (binman + BL31)'
+        run: |
+          set -o pipefail
+          make -C "${BR_DIR}" BR2_EXTERNAL="${GITHUB_WORKSPACE}" O="${OUT}" \
+            BR2_DL_DIR="${DL}" BR2_CCACHE_DIR="${CCH}" -j"$(nproc)" \
+            uboot 2>&1 | tee -a "${LOG}"
+          ls -l "${OUT}/images"/u-boot* 2>/dev/null || true
+          df -h "$GITHUB_WORKSPACE" | tail -1
+
+      - name: 'Сборка 3/4: ядро Linux + DTB'
+        run: |
+          set -o pipefail
+          make -C "${BR_DIR}" BR2_EXTERNAL="${GITHUB_WORKSPACE}" O="${OUT}" \
+            BR2_DL_DIR="${DL}" BR2_CCACHE_DIR="${CCH}" -j"$(nproc)" \
+            linux 2>&1 | tee -a "${LOG}"
+          ls -l "${OUT}/images"/Image "${OUT}/images"/*.dtb 2>/dev/null || true
+          df -h "$GITHUB_WORKSPACE" | tail -1
+
+      - name: 'Сборка 4/4: rootfs, пакет rg351p-gamepad и образ'
+        run: |
+          set -o pipefail
+          make -C "${BR_DIR}" BR2_EXTERNAL="${GITHUB_WORKSPACE}" O="${OUT}" \
+            BR2_DL_DIR="${DL}" BR2_CCACHE_DIR="${CCH}" -j"$(nproc)" \
+            2>&1 | tee -a "${LOG}"
+          ls -l "${OUT}/images"
+          df -h "$GITHUB_WORKSPACE" | tail -1
 
       - name: Проверить содержимое rootfs
         run: |
@@ -262,7 +306,6 @@ jobs:
           if [ -d "${T}/lib/modules" ]; then
             echo "В rootfs появились модули ядра - проверьте linux.fragment"; exit 1
           fi
-          # Демон должен зависеть только от libc
           echo "--- NEEDED: ---"
           readelf -d "${T}/usr/bin/rg351p-gamepad" | grep NEEDED
           test "$(readelf -d "${T}/usr/bin/rg351p-gamepad" | grep -c NEEDED)" -le 2 \
@@ -319,16 +362,13 @@ jobs:
           done
           grep -q "^CONFIG_OF_UPSTREAM=y" "$C" \
             || echo "::warning::CONFIG_OF_UPSTREAM не включён - DT берётся из дерева u-boot, а не из dts/upstream"
-          # Фрагмент должен был отменить env на диске, иначе saveenv испортит GPT
           if grep -q "^CONFIG_ENV_IS_IN_MMC=y" "$C"; then
             echo "CONFIG_ENV_IS_IN_MMC не выключен фрагментом"; exit 1
           fi
-          # и применить нашу команду загрузки
           grep -q "sysboot mmc 0:1 any" "$C" \
             || { echo "CONFIG_BOOTCOMMAND из фрагмента не применился"; exit 1; }
           grep -q "rk3326-anbernic-rg351p.dtb" "$C" \
             || { echo "в BOOTCOMMAND нет имени нашего DTB"; exit 1; }
-          # binman должен был дать единый образ
           test -f "${UD}/u-boot-rockchip.bin" || { echo "нет u-boot-rockchip.bin в $UD"; exit 1; }
           test -f "${UD}/u-boot.itb" || echo "предупреждение: нет u-boot.itb (проверьте SPL_PAD_TO)"
           echo "конфигурация u-boot OK"
@@ -379,11 +419,10 @@ jobs:
           fdisk -l "${I}/sdcard.img"
           test -s "${I}/u-boot-rockchip.bin" || { echo "нет u-boot-rockchip.bin"; exit 1; }
           echo "u-boot-rockchip.bin: $(stat -c %s "${I}/u-boot-rockchip.bin") байт"
-          # Первый сектор образа не должен быть пустым - там idbloader
           head -c 32768 "${I}/sdcard.img" | tail -c 512 | od -An -tx1 -N16
           (cd "$I" && sha256sum -c sdcard.img.gz.sha256)
 
-      - name: Артефакт
+      - name: Артефакт - образ
         uses: actions/upload-artifact@v7
         with:
           name: rg351p-gamepad-sdcard
@@ -395,12 +434,48 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Диагностический лог при ошибке
+      # ------------------------------------------------------------------
+      # Диагностика: без неё причину падения 40-минутной сборки не увидеть.
+      # ------------------------------------------------------------------
+      - name: Диагноз при ошибке
         if: failure()
         run: |
-          echo "=== конец лога сборки ==="
-          find "${OUT}" -maxdepth 3 -name "build.log" -exec echo "--- {} ---" \; -exec tail -n 60 {} \; 2>/dev/null | tail -200
-          echo "=== каталоги сборки ==="
-          ls -1 "${OUT}/build" 2>/dev/null
-          echo "=== output/images ==="
-          ls -l "${OUT}/images" 2>/dev/null
+          L="${LOG}"
+          echo "===== СТРОКИ С ОШИБКАМИ ====="
+          grep -nE "Error [0-9]+|\berror:|ERROR:|No rule to make|No space left|Killed|cannot find|undefined reference|fatal|Fatal" "$L" 2>/dev/null | tail -n 80 || true
+          echo
+          echo "===== ПОСЛЕДНИЕ СОБИРАВШИЕСЯ ПАКЕТЫ (строки '>>>') ====="
+          grep -nE "^>>> " "$L" 2>/dev/null | tail -n 30 || true
+          echo
+          echo "===== ПОСЛЕДНИЕ 250 СТРОК ЛОГА ====="
+          tail -n 250 "$L" 2>/dev/null || true
+          echo
+          echo "===== ДИСК ====="
+          df -h
+          du -sh "${OUT}" "${DL}" "${CCH}" 2>/dev/null || true
+          # Копируем лог в workspace: upload-artifact не принимает пути снаружи.
+          mkdir -p "${GITHUB_WORKSPACE}/artifacts"
+          cp "${L}" "${GITHUB_WORKSPACE}/artifacts/br-build.log" 2>/dev/null || true
+          ls -l "${GITHUB_WORKSPACE}/artifacts" 2>/dev/null || true
+
+      - name: Артефакт - лог сборки (при ошибке)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log
+          path: artifacts/br-build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      # Сохраняем даже при падении: иначе каждый повтор заново качает тулчейн,
+      # ядро и rkbin (~2-3 ГБ). Если запись с таким ключом уже есть - пропускаем,
+      # чтобы не валить успешную сборку ошибкой "Cache already exists".
+      - name: Сохранить кэш загрузок и ccache
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            dl
+            ccache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
