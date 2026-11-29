@@ -12,4 +12,15 @@ install -D -m 0644 "${BOARD_DIR}/extlinux.conf" "${TARGET_DIR}/boot/extlinux/ext
 # Подсказка на устройстве: как управлять геймпадом без ПК.
 install -D -m 0644 "${BOARD_DIR}/README-on-device.txt" "${TARGET_DIR}/root/README.txt"
 
-echo "post-build: extlinux.conf и README установлены в ${TARGET_DIR}"
+# В linux.fragment выключен CONFIG_NET (на RG351P нет ни Wi-Fi, ни Ethernet),
+# а значит нет и AF_UNIX. Без него busybox syslogd/klogd не могут создать
+# /dev/log и падают при старте, а S40network безуспешно поднимает интерфейсы.
+# Убираем эти init-скрипты, чтобы загрузка была чистой. Ядро при этом пишет
+# в последовательную консоль ttyS2 — отладочный вывод никуда не девается.
+# Если CONFIG_NET снова включить, скрипты просто не удалятся (их не будет в
+# списке) либо можно удалить этот блок.
+for s in S01syslogd S02klogd S40network S41ifplugd; do
+  rm -f "${TARGET_DIR}/etc/init.d/${s}"
+done
+
+echo "post-build: extlinux.conf и README установлены в ${TARGET_DIR}, сеть отключена"

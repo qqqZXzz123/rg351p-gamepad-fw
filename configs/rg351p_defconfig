@@ -17,7 +17,11 @@ BR2_aarch64=y
 BR2_cortex_a35=y
 BR2_TOOLCHAIN_EXTERNAL=y
 BR2_TOOLCHAIN_EXTERNAL_ARM_AARCH64=y
-BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_6_12=y
+# Версию заголовков ядра здесь указывать не нужно: при внешнем тулчейне они
+# приезжают вместе с ним (Arm AArch64 rel1 даёт BR2_TOOLCHAIN_HEADERS_AT_LEAST_6_6,
+# а нашему userspace нужны только libc, linux/input.h и uinput.h).
+# Символы BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_* при внешнем тулчейне невидимы —
+# такая строка молча выпала бы из .config.
 
 # --- Общие настройки системы -------------------------------------------------
 BR2_TARGET_GENERIC_HOSTNAME="rg351p-gamepad"
@@ -43,7 +47,16 @@ BR2_LINUX_KERNEL_IMAGE=y
 BR2_LINUX_KERNEL_USE_ARCH_DEFAULT_CONFIG=y
 BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_RG351P_GAMEPAD_PATH)/board/anbernic/rg351p/linux.fragment"
 BR2_LINUX_KERNEL_DTS_SUPPORT=y
-BR2_LINUX_KERNEL_CUSTOM_DTS_PATH="$(BR2_EXTERNAL_RG351P_GAMEPAD_PATH)/board/anbernic/rg351p/dts/rk3326-anbernic-rg351p.dts"
+# ВАЖНО: именно CUSTOM_DTS_DIR, а не CUSTOM_DTS_PATH.
+# Начиная с ядра 6.12 kbuild больше не умеет собирать DTB из файла, лежащего
+# прямо в arch/arm64/boot/dts/ (там нет ни одного правила %.dtb — только
+# subdir-y += <vendor>). CUSTOM_DTS_PATH копирует файл именно туда и даёт
+# «No rule to make target 'arch/arm64/boot/dts/<имя>.dtb'».
+# CUSTOM_DTS_DIR копирует каталог «как есть» поверх arch/<arch>/boot/dts/,
+# поэтому наш DTS лежит в подкаталоге вендора (dts/rockchip/...) и собирается
+# как rockchip/rk3326-anbernic-rg351p.dtb — ровно по правилам in-tree.
+# В BINARIES_DIR он попадает уже без префикса каталога (rk3326-anbernic-rg351p.dtb).
+BR2_LINUX_KERNEL_CUSTOM_DTS_DIR="$(BR2_EXTERNAL_RG351P_GAMEPAD_PATH)/board/anbernic/rg351p/dts"
 BR2_LINUX_KERNEL_INSTALL_TARGET=y
 BR2_LINUX_KERNEL_NEEDS_HOST_OPENSSL=y
 

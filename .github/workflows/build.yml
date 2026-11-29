@@ -66,6 +66,13 @@ jobs:
           # dry-run без /dev/input честно завершается с кодом 1
           /tmp/rg351p-gamepad -d -w 0 -M package/rg351p-gamepad/rg351p-gamepad.conf || true
 
+      - name: Фрагменты конфигурации (статически)
+        run: |
+          # Мгновенная проверка linux.fragment/uboot.fragment без исходников ядра:
+          # синтаксис строк, обязательные символы, отсутствие «=m», одна платформа,
+          # DEBUG_INFO отключён, и ничто из «ускорения» не задело нужное.
+          python3 tests/test_fragment.py
+
       - name: Синтаксис скриптов
         run: |
           bash -n build.sh
@@ -123,7 +130,7 @@ jobs:
         run: |
           set -e
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends device-tree-compiler
+          sudo apt-get install -y --no-install-recommends device-tree-compiler rsync
           # Нужны ровно те заголовки и dtsi того ядра, что будет собирать Buildroot.
           KV=$(sed -n 's/^BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE=//p' \
                  "${GITHUB_WORKSPACE}/configs/rg351p_defconfig" | tr -d '"')
@@ -138,9 +145,41 @@ jobs:
           test -e include/dt-bindings/input/linux-event-codes.h || {
             echo "симлинк linux-event-codes.h битый - sparse-checkout неполный"; exit 1; }
 
-          cpp -nostdinc -I include -I arch/arm64/boot/dts -undef -D__DTS__ \
+          # --- Раскладка DTS: ровно та, которую ждёт kbuild начиная с 6.12 ----
+          # Buildroot копирует каталог из BR2_LINUX_KERNEL_CUSTOM_DTS_DIR «как
+          # есть» поверх arch/<arch>/boot/dts/. В arm64 там нет ни одного
+          # правила %.dtb (только subdir-y += <vendor>), поэтому DTS обязан
+          # лежать в подкаталоге вендора. Иначе сборка ядра падает с
+          # «No rule to make target 'arch/arm64/boot/dts/<имя>.dtb'» — ровно
+          # так и было в прогоне 46172241243.
+          DTS_DIR="${GITHUB_WORKSPACE}/board/anbernic/rg351p/dts"
+          DEF="${GITHUB_WORKSPACE}/configs/rg351p_defconfig"
+          # Так же список DTS строит linux.mk: find <dir> -name '*.dts' -printf '%P'
+          DTS_LIST=$(find "$DTS_DIR" -name '*.dts' -printf '%P\n')
+          echo "цели сборки DTB будут: $(echo "$DTS_LIST" | sed 's/\.dts$/.dtb/')"
+          [ "$DTS_LIST" = "rockchip/rk3326-anbernic-rg351p.dts" ] || {
+            echo "::error::нужен ровно один DTS по пути rockchip/rk3326-anbernic-rg351p.dts, найдено: $DTS_LIST"
+            exit 1; }
+          grep -q '^BR2_LINUX_KERNEL_CUSTOM_DTS_DIR=' "$DEF" || {
+            echo "::error::в defconfig нет BR2_LINUX_KERNEL_CUSTOM_DTS_DIR"; exit 1; }
+          ! grep -q '^BR2_LINUX_KERNEL_CUSTOM_DTS_PATH=' "$DEF" || {
+            echo "::error::BR2_LINUX_KERNEL_CUSTOM_DTS_PATH deprecated с ядра 6.12 и для arm64 не работает — нужен CUSTOM_DTS_DIR"
+            exit 1; }
+          # Внутри DTS include должен быть без префикса вендора: файл сам
+          # окажется в arch/arm64/boot/dts/rockchip/, а cpp ищет "..." от
+          # каталога включающего файла.
+          ! grep -q '#include "rockchip/' "$DTS_DIR/rockchip/rk3326-anbernic-rg351p.dts" || {
+            echo "::error::#include "rockchip/..." не разрешится из arch/arm64/boot/dts/rockchip/"
+            exit 1; }
+
+          # Раскладываем копию ровно так, как это сделает Buildroot
+          rsync -a --ignore-times "$DTS_DIR"/ arch/arm64/boot/dts/
+          test -f arch/arm64/boot/dts/rockchip/rk3326-anbernic-rg351m.dtsi || {
+            echo "::error::в ядре ${KV} нет rk3326-anbernic-rg351m.dtsi"; exit 1; }
+
+          cpp -nostdinc -I include -I arch/arm64/boot/dts/rockchip -undef -D__DTS__ \
             -x assembler-with-cpp \
-            "${GITHUB_WORKSPACE}/board/anbernic/rg351p/dts/rk3326-anbernic-rg351p.dts" \
+            arch/arm64/boot/dts/rockchip/rk3326-anbernic-rg351p.dts \
             -o /tmp/kdt/board.pp
           dtc -I dts -O dtb -o /tmp/kdt/board.dtb /tmp/kdt/board.pp 2>/tmp/kdt/dtc.log || \
             { cat /tmp/kdt/dtc.log; exit 1; }
@@ -215,16 +254,26 @@ jobs:
 
       # restore/save раздельно: кэш загрузок (~2 ГБ: тулчейн, ядро, rkbin)
       # сохраняется даже если сборка упала, иначе каждый повтор качает всё заново.
-      - name: Восстановить кэш загрузок и ccache
-        id: cache
+      # Кэши разделены: архив с загрузками (dl) меняется редко, а ccache полезно
+      # обновлять каждый прогон. Ключ ccache содержит run_id/run_attempt, поэтому
+      # cache/save не спотыкается о «Cache already exists» и кэш всегда растёт.
+      - name: Восстановить кэш загрузок (dl)
+        id: cache_dl
         uses: actions/cache/restore@v6
         with:
-          path: |
-            dl
-            ccache
-          key: br-${{ env.BUILDROOT_VERSION }}-${{ hashFiles('configs/rg351p_defconfig', 'board/**', 'package/**') }}
+          path: dl
+          key: br-dl-${{ env.BUILDROOT_VERSION }}-${{ hashFiles('configs/rg351p_defconfig', 'board/**', 'package/**') }}
           restore-keys: |
-            br-${{ env.BUILDROOT_VERSION }}-
+            br-dl-${{ env.BUILDROOT_VERSION }}-
+
+      - name: Восстановить кэш ccache
+        id: cache_cc
+        uses: actions/cache/restore@v6
+        with:
+          path: ccache
+          key: br-ccache-${{ env.BUILDROOT_VERSION }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            br-ccache-${{ env.BUILDROOT_VERSION }}-
 
       - name: Клонировать Buildroot
         run: |
@@ -241,13 +290,77 @@ jobs:
             BR2_DL_DIR="${DL}" BR2_CCACHE_DIR="${CCH}" \
             rg351p_defconfig
           echo "--- ключевые опции получившегося .config ---"
-          grep -E "^BR2_PACKAGE_RG351P_GAMEPAD|^BR2_PACKAGE_ROCKCHIP_RKBIN_BL31_FILENAME|^BR2_TARGET_UBOOT_(BOARD_DEFCONFIG|CUSTOM_VERSION_VALUE)|^BR2_LINUX_KERNEL_(CUSTOM_VERSION_VALUE|CUSTOM_DTS_PATH|IMAGE)|^BR2_ROOTFS_POST_(BUILD|IMAGE)_SCRIPT|^BR2_CCACHE" \
+          grep -E "^BR2_PACKAGE_RG351P_GAMEPAD|^BR2_PACKAGE_ROCKCHIP_RKBIN_BL31_FILENAME|^BR2_TARGET_UBOOT_(BOARD_DEFCONFIG|CUSTOM_VERSION_VALUE)|^BR2_LINUX_KERNEL_(CUSTOM_VERSION_VALUE|CUSTOM_DTS_DIR|IMAGE)|^BR2_ROOTFS_POST_(BUILD|IMAGE)_SCRIPT|^BR2_CCACHE" \
             "${OUT}/.config" || true
           echo "--- предупреждения о несуществующих символах (если есть) ---"
           make -C "${BR_DIR}" \
             BR2_EXTERNAL="${GITHUB_WORKSPACE}" O="${OUT}" \
             BR2_DL_DIR="${DL}" BR2_CCACHE_DIR="${CCH}" \
             olddefconfig 2>&1 | tee -a "${LOG}"
+
+          # Buildroot молча выбрасывает из .config строки defconfig'а, чей символ
+          # не существует или невидим из-за зависимостей (так однажды выпала
+          # BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_6_12 — при внешнем тулчейне эти
+          # символы невидимы). Сверяем каждую строку.
+          bad=0; total=0
+          while IFS= read -r line; do
+            case "$line" in ''|'#'*) continue ;; esac
+            total=$((total + 1))
+            grep -qxF -- "$line" "${OUT}/.config" || {
+              echo "::error::строка defconfig не дожила до .config: $line"; bad=1; }
+          done < configs/rg351p_defconfig
+          [ $bad -eq 0 ] || { echo "в defconfig есть несуществующие/невидимые символы"; exit 1; }
+          echo "все ${total} строк defconfig присутствуют в .config Buildroot'а"
+
+      # ----------------------------------------------------------------------
+      # Ранняя проверка конфигурации ядра.
+      # `linux-configure` скачивает и распаковывает исходники, прогоняет arm64
+      # defconfig и merge_config.sh — это минуты, а не полчаса. Здесь ловится то,
+      # что иначе всплывает только в самом конце сборки:
+      #   * merge_config.sh МОЛЧА выбрасывает символы, которых нет в Kconfig или
+      #     которые невидимы из-за зависимостей (так однажды потерялся
+      #     JOYSTICK_ADC: в arm64 defconfig выключен INPUT_JOYSTICK);
+      #   * итоговый .config не соответствует заявленному во фрагменте.
+      # ----------------------------------------------------------------------
+      - name: 'Ранняя проверка: конфигурация ядра (linux-configure)'
+        run: |
+          set -o pipefail
+          make -C "${BR_DIR}" BR2_EXTERNAL="${GITHUB_WORKSPACE}" O="${OUT}" \
+            BR2_DL_DIR="${DL}" BR2_CCACHE_DIR="${CCH}" -j"$(nproc)" \
+            linux-configure 2>&1 | tee -a "${LOG}"
+          KD=$(ls -d "${OUT}"/build/linux-* | head -1)
+          [ -f "${KD}/.config" ] || { echo "::error::ядро не сконфигурировалось"; exit 1; }
+          echo "каталог ядра: ${KD}"
+
+          FRAG=board/anbernic/rg351p/linux.fragment
+          bad=0
+          while IFS= read -r line; do
+            sym="${line%%=*}"; want="${line#*=}"
+            got=$(sed -n "s|^${sym}=||p" "${KD}/.config" | head -1)
+            if [ -z "$got" ]; then
+              echo "::error::${sym} из ${FRAG} не попал в .config — символа нет в Kconfig или он невидим из-за зависимостей"
+              bad=1
+            elif [ "$got" != "$want" ]; then
+              echo "::error::${sym} = ${got}, во фрагменте ${want}"
+              bad=1
+            fi
+          done < <(grep -E '^CONFIG_[A-Z0-9_]+=' "$FRAG")
+          [ $bad -eq 0 ] || { echo "фрагмент ядра применился не полностью"; exit 1; }
+
+          # Символы в именах бывают со строчными буквами (CONFIG_I2C_MUX_PCA954x),
+          # поэтому регистр учитываем. Платформы считаем строго по списку из
+          # arch/arm64/Kconfig.platforms — ARCH_HAS_*/ARCH_SUPPORTS_* не в счёт.
+          echo "включено символов (=y/=m): $(grep -cE '^CONFIG_[A-Za-z0-9_]+=[ym]$' "${KD}/.config")"
+          NP=0
+          for pl in $(sed -n 's/^config \(ARCH_[A-Z0-9_]*\)$/\1/p' \
+                        "${KD}/arch/arm64/Kconfig.platforms"); do
+            grep -q "^CONFIG_${pl}=y" "${KD}/.config" && NP=$((NP + 1))
+          done
+          echo "платформ arm64 включено: ${NP} (arm64 defconfig включает все 42)"
+          [ "$NP" -le 3 ] || echo "::warning::включено ${NP} платформ — ядро собирается дольше, чем нужно (см. раздел 3.4 README)"
+          grep -q '^CONFIG_DEBUG_INFO_NONE=y' "${KD}/.config" \
+            || echo "::warning::DEBUG_INFO снова включён — сборка ядра будет заметно дольше"
+          echo "конфигурация ядра совпадает с фрагментом"
 
       # ----------------------------------------------------------------------
       # Сборка разбита на этапы: по имени упавшего шага сразу видно, что сломалось.
@@ -306,6 +419,13 @@ jobs:
           if [ -d "${T}/lib/modules" ]; then
             echo "В rootfs появились модули ядра - проверьте linux.fragment"; exit 1
           fi
+          # CONFIG_NET выключен: AF_UNIX нет, поэтому syslogd/klogd/S40network
+          # не стартовали бы. Их обязан убрать post-build.sh.
+          for s in S01syslogd S02klogd S40network S41ifplugd; do
+            test ! -e "${T}/etc/init.d/${s}" \
+              || { echo "В rootfs остался ${s}, хотя CONFIG_NET выключен"; exit 1; }
+          done
+          echo "--- init-скрипты в rootfs ---"; ls "${T}/etc/init.d"
           echo "--- NEEDED: ---"
           readelf -d "${T}/usr/bin/rg351p-gamepad" | grep NEEDED
           test "$(readelf -d "${T}/usr/bin/rg351p-gamepad" | grep -c NEEDED)" -le 2 \
@@ -321,6 +441,7 @@ jobs:
           echo "ядро: $KD"
           C="${KD}/.config"
           for opt in CONFIG_ARM64 CONFIG_ARCH_ROCKCHIP \
+                     CONFIG_INPUT_JOYSTICK CONFIG_DEBUG_INFO_NONE \
                      CONFIG_MMC_DW_ROCKCHIP CONFIG_EXT4_FS CONFIG_EFI_PARTITION \
                      CONFIG_DEVTMPFS_MOUNT CONFIG_CONFIGFS_FS \
                      CONFIG_I2C_RK3X CONFIG_MFD_RK8XX_I2C CONFIG_REGULATOR_RK808 \
@@ -343,6 +464,15 @@ jobs:
           done
           grep -q "^# CONFIG_MODULES is not set" "$C" \
             || { echo "CONFIG_MODULES не выключен"; exit 1; }
+          # Скорость сборки: платформа должна остаться одна (см. раздел 3.4 README)
+          NA=0
+          for pl in $(sed -n 's/^config \(ARCH_[A-Z0-9_]*\)$/\1/p' \
+                        "${KD}/arch/arm64/Kconfig.platforms"); do
+            grep -q "^CONFIG_${pl}=y" "$C" && NA=$((NA + 1))
+          done
+          echo "платформ arm64 включено: $NA"
+          [ "$NA" -le 3 ] || { echo "::warning::включено $NA платформ arm64 - ядро собирается дольше, чем нужно"; }
+          echo "всего включено символов: $(grep -cE '^CONFIG_[A-Za-z0-9_]+=[ym]$' "$C")"
           echo "конфигурация ядра OK"
 
       - name: Проверить конфигурацию U-Boot
@@ -470,12 +600,18 @@ jobs:
       # Сохраняем даже при падении: иначе каждый повтор заново качает тулчейн,
       # ядро и rkbin (~2-3 ГБ). Если запись с таким ключом уже есть - пропускаем,
       # чтобы не валить успешную сборку ошибкой "Cache already exists".
-      - name: Сохранить кэш загрузок и ccache
-        if: always() && steps.cache.outputs.cache-hit != 'true'
+      - name: Сохранить кэш загрузок (dl)
+        if: always() && steps.cache_dl.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v6
         with:
-          path: |
-            dl
-            ccache
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+          path: dl
+          key: ${{ steps.cache_dl.outputs.cache-primary-key }}
+
+      - name: Сохранить кэш ccache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ccache
+          key: ${{ steps.cache_cc.outputs.cache-primary-key }}

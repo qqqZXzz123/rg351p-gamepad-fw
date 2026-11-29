@@ -62,6 +62,10 @@ USB HID-геймпадом. Никаких эмуляторов, оболоче�
 * `gamepad_desc.h` не разошёлся с `tools/gen-gamepad-desc.sh`;
 * демон собирается хостовым `gcc -O2 -Wall -Wextra -Werror -std=gnu11`;
 * `bash -n` / `sh -n` для всех скриптов;
+* `tests/test_fragment.py` — статическая проверка `linux.fragment` и
+  `uboot.fragment`: синтаксис каждой строки, обязательные символы, отсутствие
+  `=m`, ровно одна платформа `ARCH_*`, `DEBUG_INFO` отключён, `distro_bootcmd`
+  не используется, и ничто из блока «ускорение» не задело нужное;
 * `tests/test_conf.py` — разбор `rg351p-gamepad.conf`: все имена кодов известны
   демону, номера кнопок в диапазоне 1..16 и не дублируются, 4 слота осей и 4
   направления hat на месте, и **дефолтная таблица в C совпадает с конфигом**;
@@ -71,21 +75,35 @@ USB HID-геймпадом. Никаких эмуляторов, оболоче�
 * **внешние версии существуют**: архив ядра на cdn.kernel.org, `odroid-go2_defconfig`
   в теге u-boot, `rk3326-anbernic-rg351m.dtsi` в ядре и BL31 — именно в том коммите
   rkbin, который закрепил Buildroot (`ROCKCHIP_RKBIN_VERSION`);
+* **раскладка DTS правильная**: файл обязан лежать в подкаталоге вендора
+  (`dts/rockchip/...`), в defconfig должен быть `BR2_LINUX_KERNEL_CUSTOM_DTS_DIR`
+  и не должно быть deprecated-`CUSTOM_DTS_PATH`, а `#include` внутри DTS — без
+  префикса `rockchip/`. Начиная с ядра 6.12 kbuild не умеет собирать DTB из
+  файла, лежащего прямо в `arch/arm64/boot/dts/`, — именно так падал прогон
+  46172241243 (`No rule to make target 'arch/arm64/boot/dts/….dtb'`);
 * **DTS компилируется** `cpp` + `dtc` против реального дерева ядра v6.12.22
-  (sparse-клон `gregkh/linux`), без единого предупреждения по нашему файлу, а в
+  (sparse-клон `gregkh/linux`, файл раскладывается `rsync` ровно так же, как это
+  делает Buildroot), без единого предупреждения по нашему файлу, а в
   получившемся DTB проверяются `dr_mode`, `otg-port`/`host-port`,
   `#io-channel-cells` у `io-channel-mux`, отсутствие `always-on` у `usb_midu`
-  и ровно 23 узла `linux,code`.
+  и ровно 23 узла `linux,code`. Получившийся DTB байт в байт совпадает с тем,
+  что собирает kbuild ядра.
 
-**2. `build` (~30–60 минут)** — клонирует Buildroot и собирает образ **в четыре
-отдельных шага** (`rockchip-rkbin` → `uboot` → `linux` → всё остальное), поэтому
-по имени упавшего шага сразу видно, что именно сломалось. Весь вывод пишется в
+**2. `build`** — клонирует Buildroot, сначала прогоняет **`linux-configure`** и
+сверяет получившийся `.config` ядра с `linux.fragment` (это минуты, и именно
+здесь ловятся символы, которые `merge_config.sh` молча выбросил), а затем
+собирает образ **в четыре отдельных шага** (`rockchip-rkbin` → `uboot` → `linux`
+→ всё остальное), поэтому по имени упавшего шага сразу видно, что именно
+сломалось. Весь вывод пишется в
 `/tmp/br-build.log`; при ошибке отдельный шаг печатает последние 250 строк, все
 строки с `error:`/`Error N`/`No space left`, список последних собиравшихся
 пакетов и `df -h`, а сам лог выкладывается артефактом **`build-log`**.
 
-Кэш `dl/` + `ccache/` сохраняется через `actions/cache/save` с `if: always()` —
-иначе после падения каждый повтор заново качал бы тулчейн, ядро и rkbin (~2–3 ГБ).
+Кэши `dl/` и `ccache/` **раздельные**: архив загрузок меняется редко (ключ — хеш
+конфигурации), а ccache сохраняется каждый прогон (в ключ добавлены `run_id` и
+`run_attempt`, поэтому `cache/save` не спотыкается о «Cache already exists»).
+Оба — через `actions/cache/save` с `if: always()` и `continue-on-error`, иначе
+после падения каждый повтор заново качал бы тулчейн, ядро и rkbin (~2–3 ГБ).
 `BR2_CCACHE_INITIAL_SETUP="--max-size=1G"` ограничивает ccache: дефолт ccache —
 5 ГБ, а диск на раннере не резиновый.
 
@@ -147,6 +165,71 @@ Workflow на всякий случай делает `chmod +x` сам в обо
 
 ---
 
+### 3.4 Скорость сборки
+
+Главный потребитель времени — ядро, а `arm64 defconfig` устроен щедро: в нём
+включены **все 42 платформы arm64** (Tegra, Qualcomm, Renesas, i.MX/NXP, Exynos,
+Amlogic, MediaTek, Broadcom, Apple, TI K3, Xilinx, STM32, Marvell, Hisilicon…)
+вместе с их часами, пинконтроллерами, регуляторами, PHY, термодатчиками и
+watchdog'ами, а сверху — `DEBUG_INFO` (DWARF), сети, PCI, SCSI/ATA/NVMe, медиа,
+staging, BPF, cgroup, трассировка. Для RK3326 всё это мёртвый код.
+
+Секция «Ускорение сборки» в конце `board/anbernic/rg351p/linux.fragment`
+выключает лишнее. Измерено на исходниках 6.12.22
+(`make defconfig` → `merge_config.sh` → `olddefconfig`):
+
+| | было | стало |
+|---|---|---|
+| включённых символов (`=y`/`=m`) в `.config` | 3842 | 1444 |
+| платформ `ARCH_*` | 42 | 1 (`ARCH_ROCKCHIP`) |
+| `DEBUG_INFO` | DWARF от тулчейна | `DEBUG_INFO_NONE` |
+| сети | IPv4+IPv6+netfilter+драйверы NIC/PHY | выключены |
+
+Замерено на одном и том же стенде (исходники 6.12.22, чистое дерево после
+`mrproper`, `make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j2 Image`,
+2 ядра, gcc 14.2):
+
+| | было | стало | выигрыш |
+|---|---|---|---|
+| время сборки `Image` | 2045 с (34 мин 05 с) | 561 с (9 мин 21 с) | **3,6×** |
+| скомпилировано объектов | 6177 | 2162 | 2,9× |
+| размер `Image` | 50,8 МБ | 14,1 МБ | 3,6× |
+| включённых символов | 3838 | 1445 | 2,7× |
+
+Побочный, но важный эффект: `Image` в 50,8 МБ впритык подходил к нашей
+ext4-партиции в 64 МБ (`BR2_TARGET_ROOTFS_EXT2_SIZE`), где кроме ядра лежат
+DTB, busybox и демон. С 14 МБ запас стал комфортным.
+
+Для масштаба: прогон CI со «старой» конфигурацией шёл 48 мин 24 с за **всё**
+(тулчейн, rkbin, U-Boot с binman, ядро, rootfs, образ) на 4 vCPU и падал в самом
+конце этапа ядра. На четырёх ядрах и с тёплым ccache этап ядра теперь занимает
+единицы минут.
+
+Каждая строка фрагмента проверена на «доживает до итогового `.config`» —
+иначе `merge_config.sh` молча выбросил бы её, и часть драйверов просто не
+собралась бы (так в своё время потерялся `JOYSTICK_ADC`). Локально это делает
+`tools/check-linux-fragment.sh /путь/к/исходникам/ядра`, в CI — шаг
+«Ранняя проверка: конфигурация ядра» и шаг «Фрагменты конфигурации применились
+полностью».
+
+Что ещё ускоряет сборку:
+
+* **ccache** (`BR2_CCACHE=y`, каталог кэшируется между прогонами) — на тёплом
+  кэше ядро и U-Boot компилируются в разы быстрее;
+* **внешний тулчейн** (`BR2_TOOLCHAIN_EXTERNAL_ARM_AARCH64`) — свой gcc/musl
+  не собирается вообще;
+* **`CONFIG_MODULES` выключен** — нет ни одного `.ko`, а значит ни `modpost`,
+  ни `depmod`, ни установки модулей в rootfs;
+* **`dl/` в кэше** — тулчейн, ядро, rkbin и U-Boot не перекачиваются;
+* **ранний `linux-configure`** — ошибка в конфигурации стоит минут, а не
+  получаса сборки.
+
+Если что-то из выключенного понадобится (например, сеть для отладки через
+USB-Ethernet), удалите из фрагмента соответствующую строку — остальное уцелеет.
+Обратите внимание: при `# CONFIG_NET is not set` символы `WIRELESS`/`WLAN`/
+`BLUETOOTH` становятся невидимыми, поэтому их в фрагменте нет (строка
+`# CONFIG_WLAN is not set` просто не дожила бы до `.config`).
+
 ## 4. Прошивка и подключение
 
 ```bash
@@ -176,7 +259,7 @@ gunzip -c output/images/sdcard.img.gz | sudo dd of=/dev/sdX bs=4M status=progres
 
 Мейнлайн знает RG351M (`rk3326-anbernic-rg351m.dtsi`, та же плата, что и RG351P),
 но в нём **нет органов управления** и **`u2phy_otg` отключён**. Наш
-`board/anbernic/rg351p/dts/rk3326-anbernic-rg351p.dts` берёт мейнлайновый dtsi
+`board/anbernic/rg351p/dts/rockchip/rk3326-anbernic-rg351p.dts` берёт мейнлайновый dtsi
 (PMIC rk817, регуляторы, SD, UART — заведомо рабочие) и добавляет:
 
 * **gpio-keys** — 19 кнопок. Раскладка GPIO взята из vendor-DTS Anbernic
@@ -244,7 +327,13 @@ gunzip -c output/images/sdcard.img.gz | sudo dd of=/dev/sdX bs=4M status=progres
 * ввод: `INPUT_EVDEV`, `KEYBOARD_GPIO`, `JOYSTICK_ADC`, `ROCKCHIP_SARADC`,
   `IIO_MUX`, `MUX_GPIO`;
 * загрузка: `MMC_DW_ROCKCHIP`, `EXT4_FS`, `EFI_PARTITION`, `DEVTMPFS_MOUNT`,
-  `MFD_RK8XX_I2C`, `REGULATOR_RK808`, `PHY_ROCKCHIP_INNO_USB2`, `ROCKCHIP_THERMAL`.
+  `MFD_RK8XX_I2C`, `REGULATOR_RK808`, `PHY_ROCKCHIP_INNO_USB2`, `ROCKCHIP_THERMAL`;
+* `INPUT_JOYSTICK=y` — без него `JOYSTICK_ADC` невидим и драйвер аналоговых
+  стиков молча не собирается (в arm64 defconfig джойстики выключены);
+* `CONFIG_NET` выключен — на плате нет ни Wi-Fi, ни Ethernet, поэтому из rootfs
+  убираются `S01syslogd`/`S02klogd`/`S40network` (без `AF_UNIX` они не стартуют);
+  логи ядра по-прежнему идут в последовательную консоль `ttyS2`;
+* остальное выключено ради скорости сборки — см. раздел 3.4.
 
 ### 5.4 Демон `rg351p-gamepad`
 
@@ -393,7 +482,10 @@ tail -f /var/log/rg351p-gamepad.log
 external.desc, Config.in, external.mk   BR2_EXTERNAL-обвязка
 configs/rg351p_defconfig                вся конфигурация образа
 board/anbernic/rg351p/
-    dts/rk3326-anbernic-rg351p.dts      кнопки, стики, USB-peripheral
+    dts/rockchip/rk3326-anbernic-rg351p.dts
+                                        кнопки, стики, USB-peripheral
+                                        (обязательно в подкаталоге вендора:
+                                        так требует kbuild ядра >= 6.12)
     linux.fragment                      конфиг ядра
     uboot.fragment                      env/bootcmd/ext4
     genimage.cfg                        разметка SD-карты
@@ -407,7 +499,10 @@ package/rg351p-gamepad/
     S90rg351p-gamepad                   автозапуск
     Config.in, rg351p-gamepad.mk        пакет Buildroot
 tools/gen-gamepad-desc.sh               генератор gamepad_desc.h
+tools/check-linux-fragment.sh           сверка linux.fragment с .config ядра
+                                        (нужны исходники ядра той же версии)
 tests/test_conf.py                      проверки конфига и его связи с C-кодом
+tests/test_fragment.py                  статические проверки обоих фрагментов
 tests/test_c_daemon.py                  E2E на uinput
 .github/workflows/build.yml             сборка и проверки в GitHub Actions
 build.sh                                локальная сборка
